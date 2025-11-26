@@ -999,19 +999,19 @@ fn render_message(ui: &mut egui::Ui, text: &str) {
 }
 
 fn setup_egui_style(mut commands: Commands, mut egui_ctx: EguiContexts, config: Res<Config>) {
-    let noto_sans = FontData::from_static(include_bytes!(".././assets/fonts/NotoSans-Regular.ttf"));
-    let noto_mono = FontData::from_static(include_bytes!(".././assets/fonts/NotoSansMono-Regular.ttf"));
-    let noto_emoji = FontData::from_static(include_bytes!(".././assets/fonts/NotoEmoji-Regular.ttf"));
+    let font_sans = FontData::from_static(include_bytes!(".././assets/fonts/GoogleSansFlex.ttf"));
+    let font_mono = FontData::from_static(include_bytes!(".././assets/fonts/GoogleSansCode-Regular.ttf"));
+    let font_emoji = FontData::from_static(include_bytes!(".././assets/fonts/Lilex-Regular.ttf"));
 
     let mut fonts = FontDefinitions::default();
     fonts.font_data.clear();
 
-    fonts.font_data.insert("NotoSans".to_owned(), Arc::new(noto_sans));
-    fonts.font_data.insert("NotoMono".to_owned(), Arc::new(noto_mono));
-    fonts.font_data.insert("NotoEmoji".to_owned(), Arc::new(noto_emoji));
+    fonts.font_data.insert("FontSans".to_owned(), Arc::new(font_sans));
+    fonts.font_data.insert("FontMono".to_owned(), Arc::new(font_mono));
+    fonts.font_data.insert("FontEmoji".to_owned(), Arc::new(font_emoji));
 
-    fonts.families.insert(FontFamily::Proportional, vec!["NotoSans".to_owned(), "NotoEmoji".to_owned()]);
-    fonts.families.insert(FontFamily::Monospace, vec!["NotoMono".to_owned(), "NotoEmoji".to_owned()]);
+    fonts.families.insert(FontFamily::Proportional, vec!["FontSans".to_owned(), "FontEmoji".to_owned()]);
+    fonts.families.insert(FontFamily::Monospace, vec!["FontMono".to_owned(), "FontEmoji".to_owned()]);
 
     let ctx = egui_ctx.ctx_mut().unwrap();
     ctx.set_fonts(fonts);
