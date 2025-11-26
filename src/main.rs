@@ -172,7 +172,7 @@ impl ConversationTree {
     fn ensure_valid_targets(&mut self) {
         // Rebuild/validate view_path
         if let Some(root_id) = self.root {
-            let mut valid = true;
+            let mut valid;
             if self.view_path.is_empty() {
                 valid = false;
             } else {
@@ -637,18 +637,6 @@ impl ChatState {
         self.selected_branch = 0;
     }
 
-    fn push_ai(&mut self, text: impl Into<String>, model: String) {
-        let parent = self.tree.ai_response_target;
-        self.tree.add_message(parent, ChatMessage::new_ai(text.into(), model));
-        self.selected_branch = 0;
-    }
-
-    fn push_user(&mut self, text: impl Into<String>) {
-        let parent = self.tree.ai_response_target;
-        self.tree.add_message(parent, ChatMessage::new_user(text.into()));
-        self.selected_branch = 0;
-    }
-
     fn push_system(&mut self, text: impl Into<String>) {
         // Append System messages to the currently viewed branch's leaf.
         // If the tree is empty, create a root System node.
@@ -661,11 +649,6 @@ impl ChatState {
         self.tree.set_view(Some(new_id));
         self.pending_scroll_to = Some(new_id);
         self.selected_branch = 0;
-    }
-
-    /// Get the current conversation history (path from root to view position)
-    fn get_history(&self) -> Vec<ChatMessage> {
-        self.tree.get_view_path()
     }
 
     /// Stop the current request and move the last message back to input
@@ -1457,28 +1440,6 @@ fn read_nav_intent(keyboard_events: &mut MessageReader<KeyboardInput>, keys: &Bu
         }
     }
     nav
-}
-
-fn render_nav_info(ui: &mut egui::Ui, chat: &ChatState) {
-    ui.horizontal(|ui| {
-        ui.label("Tree:");
-        if chat.tree.can_view_move_up() {
-            ui.label("Alt+Up/Down: Navigate tree");
-        } else {
-            ui.label("(Root node)");
-        }
-        let children_count = chat.tree.view_children_count();
-        if children_count > 0 {
-            ui.label(format!("| {} branches below", children_count));
-            ui.label("| Alt+Left/Right: Switch branches");
-        }
-        if let Some((index, total)) = chat.tree.get_view_sibling_info() {
-            ui.label(format!("| Branch {}/{}", index + 1, total));
-        }
-        if chat.tree.view_position != chat.tree.ai_response_target {
-            ui.label("| [Viewing history]");
-        }
-    });
 }
 
 fn egui_chat_ui(
