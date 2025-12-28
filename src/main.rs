@@ -19,7 +19,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::runtime::Runtime;
 
-// TODO Allow more than two participants per branch (local user, AIs, remote humans (later)) -> all get the responses of each other.
 // TODO When adding an AI (or starting a new conversation), the user should be able to assign it a role/attitude/briefing as extension to the system prompt (replacing the "friendly AI helper" parts -> Only the formatting etc. should be constant, the role/behavior should be added dynamically, with the "friendly helper" the default if the user does not add one specifically).
 // TODO Allow human remote participants: We extend this program to a "normal" chat application where I can talk to humans and add a simple server. Then, instead of selecting an AI to respond I can connect a human to this branch. The opposite is also possible, where we can add an AI to a conversation branch and let it take over. => Human to human, Human to AI, AI to Human, AI to AI. The server only routes messages, the conversations are stored locally on the users' machines as we currently do. Claude API keys (and credits) are used locally, too-the user who adds the AI pays for it, only the messages are sent.
 // TODO Let the AIs talk without intervening.
@@ -27,8 +26,9 @@ use tokio::runtime::Runtime;
 // TODO Artifacts panel needs close button
 // TODO Scrolling within bubbles: Nodes with long text should only grow to a maximum size (80 lines, for example), then it should scroll the text when the user uses the mouse wheel or arrow keys while hovering over the selected(!) bubble. If the user selects a bubble and presses Enter, the bubble should change to text mode and allow selection and scrolling.
 // TODO Zoom should respect drawing area (no overlap with menu bar and artifacts area. Especially the input node is not behaving correctly, not only when it comes to respecting the drawing area.
+// TODO Delete branches
 // TODO Delete button should have "X" (currently it is a "?")
-// TODO Delete should only delete the selected node, the children should be connected to the deleted node's parent. To delete the whole branch, Command+Click the delete button.
+// TODO Delete should only delete the selected node, the children should be connected to the deleted node's parent. To delete the whole "branch", Command+Click the delete button.
 // TODO Refactor -> break up the huge functions into smaller functions that separate UI from behavior, remove unused functions etc., rename functions, fields, structures; should we use a different data structure for the tree, like a DAG?
 // TODO Cleanup: Add documentation. ...
 
@@ -146,6 +146,8 @@ struct ReplyChannel {
     receiver: tokio::sync::mpsc::UnboundedReceiver<StreamMessage>,
     /// Active streams keyed by AI node ID
     active_streams: std::collections::HashMap<usize, ActiveStream>,
+    /// Parent node IDs that have already claimed a first responder (for multi-AI responses)
+    first_responder_claimed: std::collections::HashSet<usize>,
 }
 
 /// A node in the conversation tree
@@ -1046,17 +1048,24 @@ const BRANCH_GAP: f32 = 80.0; // Extra gap when input is for a new branch
 fn calculate_node_height(node: &ConversationNode, is_selected: bool) -> f32 {
     if is_selected {
         // Estimate height based on text length and expanded width
+        // This should approximate the actual galley-based calculation in draw_node
         let expanded_width = NODE_WIDTH * 1.5;
         let text_width = expanded_width - 16.0; // padding
+        // Use a larger char width estimate (egui proportional fonts are ~0.5 of font size on average)
         let font_size = 13.0;
-        let chars_per_line = (text_width / (font_size * 0.6)).max(1.0) as usize;
-        let lines = (node.message.body.len() / chars_per_line).max(1) +
-                    node.message.body.matches('\n').count() + 1;
-        let text_height = lines as f32 * font_size * 1.4;
+        let avg_char_width = font_size * 0.5;
+        let chars_per_line = (text_width / avg_char_width).max(1.0) as usize;
+        // Count actual lines from newlines, plus wrapped lines
+        let newline_count = node.message.body.matches('\n').count();
+        let char_count = node.message.body.len();
+        let wrapped_lines = (char_count / chars_per_line).max(1);
+        let total_lines = wrapped_lines + newline_count;
+        // Line height is approximately 1.2x font size in egui
+        let text_height = total_lines as f32 * font_size * 1.2;
         let header_height = 30.0;
+        let padding = 16.0;
         let min_height = NODE_HEIGHT;
-        let max_height = 400.0;
-        (header_height + text_height).clamp(min_height, max_height)
+        (header_height + text_height + padding).max(min_height)
     } else {
         NODE_HEIGHT
     }
@@ -1067,6 +1076,8 @@ fn calculate_node_height(node: &ConversationNode, is_selected: bool) -> f32 {
 struct CanvasState {
     /// Computed positions for all nodes (world coordinates)
     node_positions: std::collections::HashMap<usize, egui::Pos2>,
+    /// Computed heights for all nodes (world coordinates, not scaled by zoom)
+    node_heights: std::collections::HashMap<usize, f32>,
     /// Current pan offset (world origin in screen coords)
     pan_offset: egui::Vec2,
     /// Current zoom level (1.0 = 100%)
@@ -1095,6 +1106,7 @@ impl Default for CanvasState {
     fn default() -> Self {
         Self {
             node_positions: std::collections::HashMap::new(),
+            node_heights: std::collections::HashMap::new(),
             pan_offset: egui::Vec2::ZERO,
             zoom: 1.0,
             layout_dirty: true,
@@ -1245,6 +1257,71 @@ fn compute_tree_layout(tree: &ConversationTree, canvas: &mut CanvasState, select
     canvas.layout_dirty = false;
 }
 
+/// Compute actual node heights using galley layout (must be called with UI context)
+fn compute_node_heights(
+    ui: &egui::Ui,
+    tree: &ConversationTree,
+    canvas: &mut CanvasState,
+    selected_id: Option<usize>,
+) {
+    canvas.node_heights.clear();
+
+    for (&node_id, _) in &canvas.node_positions {
+        if let Some(node) = tree.nodes.get(&node_id) {
+            let is_selected = selected_id == Some(node_id);
+            let height = if is_selected {
+                // Use galley to get actual text height
+                let expanded_width = NODE_WIDTH * 1.5;
+                let available_width = expanded_width - 16.0;
+                let font_id = egui::FontId::proportional(13.0);
+                let galley = ui.painter().layout(
+                    node.message.body.clone(),
+                    font_id,
+                    egui::Color32::WHITE,
+                    available_width,
+                );
+                let text_height = galley.rect.height();
+                let header_height = 30.0;
+                let padding = 16.0;
+                (header_height + text_height + padding).max(NODE_HEIGHT)
+            } else {
+                NODE_HEIGHT
+            };
+            canvas.node_heights.insert(node_id, height);
+        }
+    }
+}
+
+/// Get cached node height or calculate estimate as fallback
+fn get_node_height(canvas: &CanvasState, node: &ConversationNode, node_id: usize, is_selected: bool) -> f32 {
+    canvas.node_heights.get(&node_id).copied().unwrap_or_else(|| {
+        if is_selected {
+            calculate_node_height(node, true)
+        } else {
+            NODE_HEIGHT
+        }
+    })
+}
+
+/// Recalculate input position using accurate cached heights
+/// (layout uses estimates, this recalculates with actual galley-based heights)
+fn correct_input_position(canvas: &mut CanvasState, selected_id: Option<usize>) {
+    if let (Some(mut pos), Some(parent_id)) = (canvas.input_position, canvas.input_parent_id) {
+        // Only correct if parent is the selected node
+        if selected_id != Some(parent_id) {
+            return;
+        }
+        // Recalculate input y using parent position and accurate cached height
+        if let Some(&parent_pos) = canvas.node_positions.get(&parent_id) {
+            if let Some(&actual_height) = canvas.node_heights.get(&parent_id) {
+                // Input y = parent y + parent height + gap (same formula as layout, but with accurate height)
+                pos.y = parent_pos.y + actual_height + VERTICAL_GAP;
+                canvas.input_position = Some(pos);
+            }
+        }
+    }
+}
+
 /// Compute subtree widths, accounting for input node as virtual child of selected
 fn compute_subtree_widths_with_input(
     tree: &ConversationTree,
@@ -1373,7 +1450,8 @@ fn draw_connections(
         if let Some(node) = tree.nodes.get(&node_id) {
             let screen_pos = canvas.world_to_screen(world_pos);
             let is_selected = selected_id == Some(node_id);
-            let parent_height = calculate_node_height(node, is_selected) * canvas.zoom;
+            // Use cached height from compute_node_heights (or fallback to estimate)
+            let parent_height = get_node_height(canvas, node, node_id, is_selected) * canvas.zoom;
             // For selected nodes, the position is at the top-center, not center
             let parent_bottom = if is_selected {
                 egui::Pos2::new(
@@ -1729,21 +1807,22 @@ fn draw_node(
     let screen_pos = canvas.world_to_screen(world_pos);
     let scaled_width = if is_selected { NODE_WIDTH * 1.5 } else { NODE_WIDTH } * canvas.zoom;
 
-    // For selected nodes, calculate height based on content
-    let scaled_height = if is_selected {
-        // Estimate height based on text length and width
-        let text_width = scaled_width - 16.0 * canvas.zoom; // padding
-        let font_size = 13.0 * canvas.zoom;
-        let chars_per_line = (text_width / (font_size * 0.6)).max(1.0) as usize;
-        let lines = (node.message.body.len() / chars_per_line).max(1) +
-                    node.message.body.matches('\n').count() + 1;
-        let text_height = lines as f32 * font_size * 1.4;
-        let header_height = 30.0 * canvas.zoom;
-        let min_height = NODE_HEIGHT * canvas.zoom;
-        let max_height = 400.0 * canvas.zoom;
-        (header_height + text_height).clamp(min_height, max_height)
+    // Use cached height from compute_node_heights (scales by zoom)
+    let cached_height = get_node_height(canvas, node, node_id, is_selected);
+    let scaled_height = cached_height * canvas.zoom;
+
+    // For selected nodes, create galley for rendering (height already determined by cache)
+    let text_galley = if is_selected {
+        let available_width = scaled_width - 16.0 * canvas.zoom;
+        let font_id = egui::FontId::proportional(13.0 * canvas.zoom);
+        Some(ui.painter().layout(
+            node.message.body.clone(),
+            font_id,
+            egui::Color32::WHITE,
+            available_width,
+        ))
     } else {
-        NODE_HEIGHT * canvas.zoom
+        None
     };
 
     // For selected nodes, anchor at top-center instead of center
@@ -1801,23 +1880,9 @@ fn draw_node(
         node_rect.top() + 22.0 * canvas.zoom,
     );
 
-    if is_selected {
-        // For selected nodes, use a text galley with word wrap
-        let available_width = scaled_width - 16.0 * canvas.zoom;
-        let font_id = egui::FontId::proportional(13.0 * canvas.zoom);
-        let galley = painter.layout(
-            node.message.body.clone(),
-            font_id,
-            egui::Color32::WHITE,
-            available_width,
-        );
-
-        // Clip the galley to the node rect (minus some padding for delete button)
-        let text_rect = egui::Rect::from_min_max(
-            text_pos,
-            egui::Pos2::new(node_rect.right() - 8.0 * canvas.zoom, node_rect.bottom() - 8.0 * canvas.zoom),
-        );
-        painter.with_clip_rect(text_rect).galley(text_pos, galley, egui::Color32::WHITE);
+    if let Some(galley) = text_galley {
+        // For selected nodes, use the pre-computed galley (node sized to fit)
+        painter.galley(text_pos, galley, egui::Color32::WHITE);
     } else {
         // For non-selected nodes, show truncated preview
         let preview = truncate_text(&node.message.body, 80);
@@ -2455,6 +2520,108 @@ fn canvas_mindmap_ui(
             }
         });
 
+        // Participants UI for active branch
+        let mut participant_to_remove: Option<ParticipantId> = None;
+        let mut model_to_add: Option<String> = None;
+
+        ui.horizontal(|ui| {
+            ui.label("Participants:");
+
+            if let Some(branch_id) = chat.tree.active_branch {
+                if let Some(branch) = chat.tree.get_branch(branch_id) {
+                    for participant_id in &branch.participants.clone() {
+                        if let Some(participant) = chat.tree.get_participant(participant_id) {
+                            // Skip local user (always present, can't be removed)
+                            if matches!(participant.kind, ParticipantKind::LocalUser) {
+                                continue;
+                            }
+
+                            // Draw participant chip with X button
+                            let chip_color = egui::Color32::from_rgb(
+                                participant.color[0],
+                                participant.color[1],
+                                participant.color[2],
+                            );
+
+                            egui::Frame::new()
+                                .fill(chip_color)
+                                .inner_margin(egui::vec2(4.0, 2.0))
+                                .corner_radius(4.0)
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&participant.display_name)
+                                                    .small()
+                                                    .color(egui::Color32::WHITE)
+                                            )
+                                            .wrap_mode(egui::TextWrapMode::Extend)
+                                        );
+                                        if ui.small_button("×")
+                                            .on_hover_text("Remove from branch")
+                                            .clicked()
+                                        {
+                                            participant_to_remove = Some(participant_id.clone());
+                                        }
+                                    });
+                                })
+                                .response
+                                .on_hover_text(&participant.display_name);
+
+                            ui.add_space(4.0);
+                        }
+                    }
+                }
+            }
+
+            // Add AI participant dropdown
+            egui::ComboBox::from_id_salt("add_participant")
+                .selected_text("+")
+                .width(40.0)
+                .show_ui(ui, |ui| {
+                    ui.set_min_width(200.0);
+                    // Get current branch participants to filter out already added models
+                    let current_participants: std::collections::HashSet<String> =
+                        if let Some(branch_id) = chat.tree.active_branch {
+                            chat.tree.get_branch(branch_id)
+                                .map(|b| b.participants.iter().cloned().collect())
+                                .unwrap_or_default()
+                        } else {
+                            std::collections::HashSet::new()
+                        };
+
+                    for model in &available_models.models {
+                        let ai_id = Participant::ai_id(model);
+                        if !current_participants.contains(&ai_id) {
+                            if ui.selectable_label(false, model).clicked() {
+                                model_to_add = Some(model.clone());
+                            }
+                        }
+                    }
+                });
+        });
+
+        // Apply participant changes
+        if let Some(pid) = participant_to_remove {
+            if let Some(branch_id) = chat.tree.active_branch {
+                if let Some(branch) = chat.tree.get_branch_mut(branch_id) {
+                    branch.participants.retain(|p| p != &pid);
+                }
+            }
+        }
+
+        if let Some(model) = model_to_add {
+            let ai_id = Participant::ai_id(&model);
+            chat.tree.ensure_participant(Participant::ai(&model));
+            if let Some(branch_id) = chat.tree.active_branch {
+                if let Some(branch) = chat.tree.get_branch_mut(branch_id) {
+                    if !branch.participants.contains(&ai_id) {
+                        branch.participants.push(ai_id);
+                    }
+                }
+            }
+        }
+
         ui.separator();
 
         // Canvas area
@@ -2501,6 +2668,12 @@ fn canvas_mindmap_ui(
         let positions: Vec<(usize, egui::Pos2)> = canvas.node_positions.iter()
             .map(|(&id, &pos)| (id, pos))
             .collect();
+
+        // Compute actual node heights using galleys (single source of truth)
+        compute_node_heights(ui, &chat.tree, &mut canvas, chat.tree.ai_response_target);
+
+        // Correct input position based on accurate heights (layout used estimates)
+        correct_input_position(&mut canvas, chat.tree.ai_response_target);
 
         // Draw connections first (behind nodes)
         {
@@ -2643,10 +2816,9 @@ fn canvas_mindmap_ui(
         // Or show a centered input if there's no tree yet (new chat)
         let mut input_drag_delta: Option<egui::Vec2> = None;
         if canvas.input_position.is_some() {
-            // Calculate parent height before mutable borrow
+            // Use cached height from compute_node_heights (parent is always selected)
             let parent_height = canvas.input_parent_id
-                .and_then(|id| chat.tree.nodes.get(&id))
-                .map(|node| calculate_node_height(node, true))
+                .and_then(|id| canvas.node_heights.get(&id).copied())
                 .unwrap_or(NODE_HEIGHT);
 
             // Check if this input is for a new branch (visual feedback for "+" button)
@@ -2925,43 +3097,31 @@ fn canvas_mindmap_ui(
                 let refs = std::mem::take(&mut chat.pending_references);
                 let user_node_id = chat.tree.add_message_with_refs(parent_for_user, ChatMessage::new_user(user_msg.clone()), refs);
 
-                chat.tree.set_ai_response_target(Some(user_node_id));
+                // Get all AI participants from current branch
+                let ai_models: Vec<String> = if let Some(branch_id) = chat.tree.active_branch {
+                    chat.tree.get_branch(branch_id)
+                        .map(|b| b.participants.iter()
+                            .filter_map(|pid| {
+                                chat.tree.get_participant(pid)
+                                    .and_then(|p| match &p.kind {
+                                        ParticipantKind::AI { model } => Some(model.clone()),
+                                        _ => None,
+                                    })
+                            })
+                            .collect())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
 
-                // Create AI "thinking" node
-                let model = available_models.current_model.clone();
-                let ai_node_id = chat.tree.add_message(Some(user_node_id), ChatMessage::new_ai("...thinking...".to_string(), model.clone()));
+                // If no AI participants in branch, use the currently selected model
+                let ai_models = if ai_models.is_empty() {
+                    vec![available_models.current_model.clone()]
+                } else {
+                    ai_models
+                };
 
-                // Add AI participant to active branch
-                let ai_participant_id = Participant::ai_id(&model);
-                if let Some(branch_id) = chat.tree.active_branch {
-                    if let Some(branch) = chat.tree.get_branch_mut(branch_id) {
-                        if !branch.participants.contains(&ai_participant_id) {
-                            branch.participants.push(ai_participant_id.clone());
-                        }
-                    }
-                }
-                chat.tree.ensure_participant(Participant::ai(&model));
-
-                chat.tree.view_path = chat.tree.get_path_ids_to(Some(ai_node_id));
-                chat.tree.set_view(Some(ai_node_id));
-
-                chat.tree.set_ai_response_target(Some(ai_node_id));
-
-                // Recompute layout to include new nodes and center on AI node
-                compute_tree_layout(&chat.tree, &mut canvas, None);
-                if let Some(&ai_pos) = canvas.node_positions.get(&ai_node_id) {
-                    // Center with AI node at bottom-center of screen
-                    let bottom_center = egui::Pos2::new(canvas_rect.center().x, canvas_rect.max.y - 150.0);
-                    canvas.center_on(ai_pos, bottom_center);
-                }
-
-                // Spawn async task
-                let rt = Res::<'_, TokioRuntime>::clone(&runtime);
-                let reply_sender = channel.sender.clone();
-                let model = available_models.current_model.clone();
-                let claude_api_key = config.claude_api_key.clone();
-
-                // Build history, with references inlined into the user's message
+                // Build history once (with references inlined)
                 let mut history = chat.tree.get_path_to(Some(user_node_id));
 
                 // If user node has references, inline them into the user's message
@@ -2992,30 +3152,80 @@ fn canvas_mindmap_ui(
                     }
                 }
 
-                let task = rt.0.spawn(async move {
-                    let result = if is_claude_model(&model) {
-                        if let Some(api_key) = claude_api_key {
-                            send_to_claude(&history, &model, &api_key, ai_node_id, &reply_sender).await
-                        } else {
-                            Err("Claude API key not configured".into())
+                let rt = Res::<'_, TokioRuntime>::clone(&runtime);
+                let claude_api_key = config.claude_api_key.clone();
+
+                // Track first AI node for initial view positioning
+                let mut first_ai_node_id: Option<usize> = None;
+
+                // Create response nodes and spawn streams for all AI participants
+                for model in ai_models {
+                    // Create AI "thinking" node (all as children of user message = siblings)
+                    let ai_node_id = chat.tree.add_message(Some(user_node_id), ChatMessage::new_ai("...thinking...".to_string(), model.clone()));
+
+                    // Ensure AI participant is registered
+                    let ai_participant_id = Participant::ai_id(&model);
+                    if let Some(branch_id) = chat.tree.active_branch {
+                        if let Some(branch) = chat.tree.get_branch_mut(branch_id) {
+                            if !branch.participants.contains(&ai_participant_id) {
+                                branch.participants.push(ai_participant_id.clone());
+                            }
                         }
-                    } else {
-                        send_to_ollama(&history, &model, ai_node_id, &reply_sender).await
-                    };
-
-                    if let Err(e) = result {
-                        let _ = reply_sender.send(StreamMessage {
-                            target_ai_node: ai_node_id,
-                            content: ChatMessage::new_system(format!("Request error: {}", e)),
-                        });
                     }
-                });
+                    chat.tree.ensure_participant(Participant::ai(&model));
 
-                // Track this stream
-                channel.active_streams.insert(ai_node_id, ActiveStream {
-                    origin_node: user_node_id,
-                    task_handle: task.abort_handle(),
-                });
+                    if first_ai_node_id.is_none() {
+                        first_ai_node_id = Some(ai_node_id);
+                    }
+
+                    // Spawn async task for this AI
+                    let reply_sender = channel.sender.clone();
+                    let model_clone = model.clone();
+                    let history_clone = history.clone();
+                    let api_key_clone = claude_api_key.clone();
+
+                    let task = rt.0.spawn(async move {
+                        let result = if is_claude_model(&model_clone) {
+                            if let Some(api_key) = api_key_clone {
+                                send_to_claude(&history_clone, &model_clone, &api_key, ai_node_id, &reply_sender).await
+                            } else {
+                                Err("Claude API key not configured".into())
+                            }
+                        } else {
+                            send_to_ollama(&history_clone, &model_clone, ai_node_id, &reply_sender).await
+                        };
+
+                        if let Err(e) = result {
+                            let _ = reply_sender.send(StreamMessage {
+                                target_ai_node: ai_node_id,
+                                content: ChatMessage::new_system(format!("Request error: {}", e)),
+                            });
+                        }
+                    });
+
+                    // Track this stream
+                    channel.active_streams.insert(ai_node_id, ActiveStream {
+                        origin_node: user_node_id,
+                        task_handle: task.abort_handle(),
+                    });
+                }
+
+                // Set view and input to first AI node initially
+                // (will be updated to whichever AI completes first in apply_ai_replies)
+                if let Some(ai_id) = first_ai_node_id {
+                    chat.tree.view_path = chat.tree.get_path_ids_to(Some(ai_id));
+                    chat.tree.set_view(Some(ai_id));
+                    chat.tree.set_ai_response_target(Some(ai_id));
+                }
+
+                // Recompute layout to include new nodes
+                compute_tree_layout(&chat.tree, &mut canvas, first_ai_node_id);
+                if let Some(&user_pos) = canvas.node_positions.get(&user_node_id) {
+                    // Center with user node visible
+                    let bottom_center = egui::Pos2::new(canvas_rect.center().x, canvas_rect.max.y - 150.0);
+                    canvas.center_on(user_pos, bottom_center);
+                }
+
                 chat.input.clear();
             }
         }
@@ -3613,6 +3823,7 @@ fn startup(mut commands: Commands, _marker: NonSendMarker) {
         sender: tx,
         receiver: rx,
         active_streams: std::collections::HashMap::new(),
+        first_responder_claimed: std::collections::HashSet::new(),
     });
 
     let mut chat_state = ChatState::default();
@@ -4007,8 +4218,30 @@ fn apply_ai_replies(
                     }
                 }
 
+                // Get origin_node before removing the stream
+                let origin_node = channel.active_streams.get(&target_ai_node)
+                    .map(|s| s.origin_node);
+
                 // Remove this stream from active streams
                 channel.active_streams.remove(&target_ai_node);
+
+                // First AI to complete for this parent gets selected for viewing and input
+                if let Some(parent_id) = origin_node {
+                    if !channel.first_responder_claimed.contains(&parent_id) {
+                        channel.first_responder_claimed.insert(parent_id);
+                        chat.tree.set_view(Some(target_ai_node));
+                        chat.tree.view_path = chat.tree.get_path_ids_to(Some(target_ai_node));
+                        // Move input bubble to this AI node (next message will be its child)
+                        chat.tree.set_ai_response_target(Some(target_ai_node));
+                    }
+
+                    // Clean up first_responder_claimed when no more streams reference this parent
+                    let parent_still_has_streams = channel.active_streams.values()
+                        .any(|s| s.origin_node == parent_id);
+                    if !parent_still_has_streams {
+                        channel.first_responder_claimed.remove(&parent_id);
+                    }
+                }
             }
 
             _ => {
