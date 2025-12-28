@@ -24,5 +24,8 @@ Cargo.lock
 # Mac
 **/.DS_Store
 
+# Brain Chat user files
 config.toml
 /transcripts/
+/artifacts/
+/conversations/
