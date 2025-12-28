@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::runtime::Runtime;
 
-// TODO Allow human remote participants: We extend this program to a "normal" chat application where I can talk to humans and add a simple server. Then, instead of selecting an AI to respond I can connect a human to this branch. The opposite is also possible, where we can add an AI to a conversation branch and let it take over. => Human to human, Human to AI, AI to Human, AI to AI. The server only routes messages, the conversations are stored locally on the users' machines as we currently do. Claude API keys (and credits) are used locally, too-the user who adds the AI pays for it, only the messages are sent.
+// TODO Allow human remote participants: We extend this program to a "normal" chat application where I can talk to humans and add a simple server. Then, instead of selecting an AI to respond I can connect a human to this branch. The opposite is also possible, where we can add an AI to a conversation branch and let it take over. => Human to human, Human to AI, AI to Human, AI to AI. The server only routes messages, the conversations are stored locally on the users' machines as we currently do. Claude API keys (and credits) are used locally, too-the user who adds the AI pays for it, only the messages are sent. Make sure that the server can be run locally so we can test using the localhost.
 // TODO Let the AIs talk without intervening.
 
 // TODO Artifacts panel needs close button
@@ -1087,9 +1087,10 @@ struct EguiStyleReady;
 /// Canvas layout constants
 const NODE_WIDTH: f32 = 300.0;
 const NODE_HEIGHT: f32 = 80.0;
-const HORIZONTAL_GAP: f32 = 40.0;
+const HORIZONTAL_GAP: f32 = 150.0;  // Gap between sibling nodes/branches
 const VERTICAL_GAP: f32 = 60.0;
-const BRANCH_GAP: f32 = 80.0; // Extra gap when input is for a new branch
+#[allow(dead_code)]
+const BRANCH_GAP: f32 = 300.0; // Unused - kept for reference
 
 /// Calculate actual height of a node (in world coordinates, not scaled by zoom)
 /// Selected nodes expand to show full text content
@@ -1280,29 +1281,175 @@ fn compute_tree_layout(tree: &ConversationTree, canvas: &mut CanvasState, select
     canvas.input_position = None;
     canvas.input_parent_id = None;
 
-    // Check if input is for a new branch (active_branch differs from selected node's branch)
-    let input_is_new_branch = if let (Some(sel_id), Some(active_branch)) = (selected_id, tree.active_branch) {
-        if let Some(node) = tree.nodes.get(&sel_id) {
-            // New branch if the selected node is in a different branch than active
-            let node_branch = node.branch.unwrap_or(0);
-            node_branch != active_branch
-        } else {
-            false
-        }
-    } else {
-        false
-    };
-
     if let Some(root_id) = tree.root {
-        // First pass: compute subtree widths (treating selected node as having +1 child for input)
-        let mut subtree_widths: std::collections::HashMap<usize, f32> = std::collections::HashMap::new();
-        compute_subtree_widths_with_input(tree, root_id, &mut subtree_widths, selected_id, input_is_new_branch);
+        // First pass: assign initial positions (children spread with basic gap)
+        assign_initial_positions(tree, root_id, 0.0, 0.0, canvas, selected_id);
 
-        // Second pass: assign positions top-down (root at y=0, centered at x=0)
-        assign_positions_with_input(tree, root_id, 0.0, 0.0, &subtree_widths, canvas, selected_id, input_is_new_branch);
+        // Second pass: fix overlaps by computing actual subtree extents and shifting
+        fix_subtree_overlaps(tree, root_id, canvas);
+
+        // Third pass: position input bubble
+        if let Some(sel_id) = selected_id {
+            position_input_bubble(tree, sel_id, canvas, selected_id);
+        }
     }
 
     canvas.layout_dirty = false;
+}
+
+/// Assign initial positions - each node centered, children spread with basic gap
+/// Ignores position_override during layout calculation to ensure proper spacing
+fn assign_initial_positions(
+    tree: &ConversationTree,
+    node_id: usize,
+    center_x: f32,
+    y: f32,
+    canvas: &mut CanvasState,
+    selected_id: Option<usize>,
+) {
+    let node = match tree.nodes.get(&node_id) {
+        Some(n) => n,
+        None => return,
+    };
+
+    // Always use calculated position for layout (ignore position_override)
+    let pos = egui::Pos2::new(center_x, y);
+    canvas.node_positions.insert(node_id, pos);
+
+    if node.children.is_empty() {
+        return;
+    }
+
+    let is_selected = selected_id == Some(node_id);
+    let parent_height = calculate_node_height(node, is_selected);
+    let child_y = y + parent_height + VERTICAL_GAP;
+
+    // Initially spread children evenly with basic gap
+    let num_children = node.children.len();
+    let total_width = (num_children as f32) * NODE_WIDTH + ((num_children - 1) as f32) * HORIZONTAL_GAP;
+    let mut current_x = center_x - total_width / 2.0;
+
+    for &child_id in &node.children {
+        let child_center_x = current_x + NODE_WIDTH / 2.0;
+        assign_initial_positions(tree, child_id, child_center_x, child_y, canvas, selected_id);
+        current_x += NODE_WIDTH + HORIZONTAL_GAP;
+    }
+}
+
+/// Get the horizontal extent (min_x, max_x) of an entire subtree
+fn get_subtree_extent(tree: &ConversationTree, node_id: usize, canvas: &CanvasState) -> Option<(f32, f32)> {
+    let pos = canvas.node_positions.get(&node_id)?;
+    let mut min_x = pos.x - NODE_WIDTH / 2.0;
+    let mut max_x = pos.x + NODE_WIDTH / 2.0;
+
+    if let Some(node) = tree.nodes.get(&node_id) {
+        for &child_id in &node.children {
+            if let Some((child_min, child_max)) = get_subtree_extent(tree, child_id, canvas) {
+                min_x = min_x.min(child_min);
+                max_x = max_x.max(child_max);
+            }
+        }
+    }
+
+    Some((min_x, max_x))
+}
+
+/// Shift an entire subtree horizontally
+fn shift_subtree(tree: &ConversationTree, node_id: usize, dx: f32, canvas: &mut CanvasState) {
+    if let Some(pos) = canvas.node_positions.get_mut(&node_id) {
+        pos.x += dx;
+    }
+    if let Some(node) = tree.nodes.get(&node_id) {
+        for &child_id in &node.children {
+            shift_subtree(tree, child_id, dx, canvas);
+        }
+    }
+}
+
+/// Fix overlapping subtrees by shifting them apart
+fn fix_subtree_overlaps(tree: &ConversationTree, node_id: usize, canvas: &mut CanvasState) {
+    let node = match tree.nodes.get(&node_id) {
+        Some(n) => n,
+        None => return,
+    };
+
+    // First, recursively fix children's subtrees (bottom-up)
+    for &child_id in &node.children {
+        fix_subtree_overlaps(tree, child_id, canvas);
+    }
+
+    if node.children.len() < 2 {
+        return;
+    }
+
+    // Check adjacent children and push apart if their subtrees overlap
+    for i in 0..node.children.len() - 1 {
+        let left_child = node.children[i];
+        let right_child = node.children[i + 1];
+
+        if let (Some((_, left_max)), Some((right_min, _))) =
+            (get_subtree_extent(tree, left_child, canvas),
+             get_subtree_extent(tree, right_child, canvas))
+        {
+            let overlap = left_max + HORIZONTAL_GAP - right_min;
+            if overlap > 0.0 {
+                // Shift right child and all subsequent siblings
+                for j in (i + 1)..node.children.len() {
+                    shift_subtree(tree, node.children[j], overlap, canvas);
+                }
+            }
+        }
+    }
+
+    // Re-center children under parent
+    if let Some(parent_pos) = canvas.node_positions.get(&node_id).copied() {
+        let first_child = node.children[0];
+        let last_child = *node.children.last().unwrap();
+
+        if let (Some((left_min, _)), Some((_, right_max))) =
+            (get_subtree_extent(tree, first_child, canvas),
+             get_subtree_extent(tree, last_child, canvas))
+        {
+            let children_center = (left_min + right_max) / 2.0;
+            let offset = parent_pos.x - children_center;
+
+            if offset.abs() > 0.01 {
+                for &child_id in &node.children {
+                    shift_subtree(tree, child_id, offset, canvas);
+                }
+            }
+        }
+    }
+}
+
+/// Position the input bubble after the selected node's children
+fn position_input_bubble(tree: &ConversationTree, selected_id: usize, canvas: &mut CanvasState, _selected_id_opt: Option<usize>) {
+    let node = match tree.nodes.get(&selected_id) {
+        Some(n) => n,
+        None => return,
+    };
+
+    let parent_pos = match canvas.node_positions.get(&selected_id) {
+        Some(p) => *p,
+        None => return,
+    };
+
+    let parent_height = calculate_node_height(node, true);
+    let child_y = parent_pos.y + parent_height + VERTICAL_GAP;
+
+    if node.children.is_empty() {
+        // No children - input goes directly below
+        canvas.input_position = Some(egui::Pos2::new(parent_pos.x, child_y));
+    } else {
+        // Input goes to the right of the last child's subtree
+        let last_child = *node.children.last().unwrap();
+        if let Some((_, right_max)) = get_subtree_extent(tree, last_child, canvas) {
+            let input_x = right_max + HORIZONTAL_GAP + NODE_WIDTH / 2.0;
+            canvas.input_position = Some(egui::Pos2::new(input_x, child_y));
+        }
+    }
+
+    canvas.input_parent_id = Some(selected_id);
 }
 
 /// Compute actual node heights using galley layout (must be called with UI context)
@@ -1401,7 +1548,12 @@ fn compute_subtree_widths_with_input(
         children_total += NODE_WIDTH;
     }
 
+    // Count branch boundaries between children (where consecutive children are in different branches)
+    let branch_boundaries = count_branch_boundaries(tree, &node.children);
+
     let mut gaps = HORIZONTAL_GAP * (num_children.saturating_sub(1)) as f32;
+    // Add extra gap at each branch boundary
+    gaps += BRANCH_GAP * branch_boundaries as f32;
     // Add extra gap before input if it's for a new branch (always offset, even for first fork)
     if is_selected && input_is_new_branch {
         gaps += BRANCH_GAP;
@@ -1411,6 +1563,48 @@ fn compute_subtree_widths_with_input(
     let width = total_width.max(NODE_WIDTH);
     widths.insert(node_id, width);
     width
+}
+
+/// Count the number of branch boundaries between consecutive children
+/// Looks at the full subtree of each child to detect if different branches are used
+fn count_branch_boundaries(tree: &ConversationTree, children: &[usize]) -> usize {
+    if children.len() < 2 {
+        return 0;
+    }
+
+    let mut boundaries = 0;
+    let mut prev_branches: std::collections::HashSet<usize> = std::collections::HashSet::new();
+
+    for &child_id in children {
+        // Get all branches used in this child's subtree
+        let mut child_branches = std::collections::HashSet::new();
+        collect_subtree_branches(tree, child_id, &mut child_branches);
+
+        // Check if this subtree uses any different branches than the previous subtree
+        if !prev_branches.is_empty() && !child_branches.is_empty() {
+            // If the branch sets are disjoint (no overlap), it's a boundary
+            let has_overlap = prev_branches.intersection(&child_branches).next().is_some();
+            if !has_overlap {
+                boundaries += 1;
+            }
+        }
+
+        prev_branches = child_branches;
+    }
+
+    boundaries
+}
+
+/// Collect all branch IDs used in a subtree (recursively)
+fn collect_subtree_branches(tree: &ConversationTree, node_id: usize, branches: &mut std::collections::HashSet<usize>) {
+    if let Some(node) = tree.nodes.get(&node_id) {
+        if let Some(branch) = node.branch {
+            branches.insert(branch);
+        }
+        for &child_id in &node.children {
+            collect_subtree_branches(tree, child_id, branches);
+        }
+    }
 }
 
 /// Assign positions including input node
@@ -1452,8 +1646,13 @@ fn assign_positions_with_input(
             child_widths.push(NODE_WIDTH);
         }
 
+        // Count branch boundaries for total width calculation
+        let branch_boundaries = count_branch_boundaries(tree, &node.children);
+
         let children_total: f32 = child_widths.iter().sum();
         let mut gaps = HORIZONTAL_GAP * (num_children.saturating_sub(1)) as f32;
+        // Add extra gap at each branch boundary
+        gaps += BRANCH_GAP * branch_boundaries as f32;
         // Add extra gap before input if it's for a new branch (always offset, even for first fork)
         if is_selected && input_is_new_branch {
             gaps += BRANCH_GAP;
@@ -1465,8 +1664,26 @@ fn assign_positions_with_input(
         let parent_height = calculate_node_height(node, is_selected);
         let child_y = y + parent_height + VERTICAL_GAP;
 
+        // Track previous child's subtree branches to detect boundaries
+        let mut prev_branches: std::collections::HashSet<usize> = std::collections::HashSet::new();
+
         // Position real children
         for (i, &child_id) in node.children.iter().enumerate() {
+            // Get all branches in this child's subtree
+            let mut child_branches = std::collections::HashSet::new();
+            collect_subtree_branches(tree, child_id, &mut child_branches);
+
+            // Check if this subtree uses different branches than previous (disjoint sets)
+            if !prev_branches.is_empty() && !child_branches.is_empty() {
+                let has_overlap = prev_branches.intersection(&child_branches).next().is_some();
+                if !has_overlap {
+                    // Add extra gap at branch boundary
+                    current_x += BRANCH_GAP;
+                }
+            }
+
+            prev_branches = child_branches;
+
             let child_width = child_widths[i];
             let child_center_x = current_x + child_width / 2.0;
             assign_positions_with_input(tree, child_id, child_center_x, child_y, widths, canvas, selected_id, input_is_new_branch);
@@ -2824,7 +3041,21 @@ fn canvas_mindmap_ui(
                 let target_id = chat.tree.ai_response_target.or(chat.tree.root);
                 if let Some(id) = target_id {
                     if let Some(&pos) = canvas.node_positions.get(&id) {
-                        canvas.center_on(pos, canvas_rect.center());
+                        // Get node height to center on the middle of the node
+                        let node_height = chat.tree.nodes.get(&id)
+                            .map(|n| calculate_node_height(n, chat.tree.ai_response_target == Some(id)))
+                            .unwrap_or(NODE_HEIGHT);
+
+                        // Center on middle of node, not top
+                        let center_pos = egui::Pos2::new(pos.x, pos.y + node_height / 2.0);
+
+                        // If node is very tall, zoom out to fit it
+                        let available_height = canvas_rect.height() * 0.8; // Leave some margin
+                        if node_height > available_height {
+                            canvas.zoom = available_height / node_height;
+                        }
+
+                        canvas.center_on(center_pos, canvas_rect.center());
                     }
                 }
                 canvas.needs_initial_center = false;
