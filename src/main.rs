@@ -19,7 +19,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::runtime::Runtime;
 
-// TODO When adding an AI (or starting a new conversation), the user should be able to assign it a role/attitude/briefing as extension to the system prompt (replacing the "friendly AI helper" parts -> Only the formatting etc. should be constant, the role/behavior should be added dynamically, with the "friendly helper" the default if the user does not add one specifically).
 // TODO Allow human remote participants: We extend this program to a "normal" chat application where I can talk to humans and add a simple server. Then, instead of selecting an AI to respond I can connect a human to this branch. The opposite is also possible, where we can add an AI to a conversation branch and let it take over. => Human to human, Human to AI, AI to Human, AI to AI. The server only routes messages, the conversations are stored locally on the users' machines as we currently do. Claude API keys (and credits) are used locally, too-the user who adds the AI pays for it, only the messages are sent.
 // TODO Let the AIs talk without intervening.
 
@@ -173,6 +172,9 @@ struct ConversationNode {
     /// References to other nodes (for mind-mapping connections)
     #[serde(default)]
     references: Vec<usize>,
+    /// One-off brief that was given for this AI response (if any)
+    #[serde(default)]
+    brief: Option<String>,
 }
 
 /// The conversation tree structure
@@ -390,6 +392,7 @@ impl ConversationTree {
             artifacts: Vec::new(),
             branch: self.active_branch,
             references: Vec::new(),
+            brief: None,
         };
 
         self.nodes.insert(new_id, node);
@@ -623,6 +626,10 @@ impl ConversationTree {
         self.participants.get(id)
     }
 
+    fn get_participant_mut(&mut self, id: &ParticipantId) -> Option<&mut Participant> {
+        self.participants.get_mut(id)
+    }
+
     fn ensure_participant(&mut self, participant: Participant) {
         if !self.participants.contains_key(&participant.id) {
             self.participants.insert(participant.id.clone(), participant);
@@ -814,7 +821,11 @@ type ParticipantId = String;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 enum ParticipantKind {
     LocalUser,
-    AI { model: String },
+    AI {
+        model: String,
+        #[serde(default)]
+        persona: Option<String>,
+    },
     // Future: RemoteUser { user_id: String }
 }
 
@@ -840,16 +851,35 @@ impl Participant {
     }
 
     fn ai(model: &str) -> Self {
+        Self::ai_with_persona(model, None)
+    }
+
+    fn ai_with_persona(model: &str, persona: Option<String>) -> Self {
         Self {
             id: Self::ai_id(model),
             display_name: model.to_string(),
-            kind: ParticipantKind::AI { model: model.to_string() },
+            kind: ParticipantKind::AI { model: model.to_string(), persona },
             color: [80, 130, 180], // Blue
         }
     }
 
     fn ai_id(model: &str) -> ParticipantId {
         format!("ai_{}", model.replace([':', '.', '/'], "_"))
+    }
+
+    /// Get the persona for an AI participant, if any
+    fn get_persona(&self) -> Option<&str> {
+        match &self.kind {
+            ParticipantKind::AI { persona, .. } => persona.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Set the persona for an AI participant
+    fn set_persona(&mut self, new_persona: Option<String>) {
+        if let ParticipantKind::AI { persona, .. } = &mut self.kind {
+            *persona = new_persona;
+        }
     }
 }
 
@@ -933,6 +963,18 @@ struct ChatState {
     input_participant: Option<String>,
     /// Pending references to add to next message (shift+click nodes)
     pending_references: Vec<usize>,
+    /// Currently editing persona for this participant (None = not editing)
+    editing_persona: Option<ParticipantId>,
+    /// Temp buffer for persona text while editing
+    persona_edit_buffer: String,
+    /// Model pending add (waiting for persona input via shift+click)
+    pending_ai_add: Option<String>,
+    /// Currently editing brief (one-off instruction)
+    editing_brief: bool,
+    /// Temp buffer for brief text while editing
+    brief_edit_buffer: String,
+    /// Pending briefs to send with next message (keyed by AI participant ID)
+    pending_briefs: std::collections::HashMap<ParticipantId, String>,
 }
 
 impl ChatState {
@@ -1029,6 +1071,12 @@ impl Default for ChatState {
             pending_scroll_to: None,
             input_participant: None,
             pending_references: Vec::new(),
+            editing_persona: None,
+            persona_edit_buffer: String::new(),
+            pending_ai_add: None,
+            editing_brief: false,
+            brief_edit_buffer: String::new(),
+            pending_briefs: std::collections::HashMap::new(),
         }
     }
 }
@@ -1800,6 +1848,7 @@ fn draw_node(
     node_to_stop: &mut Option<usize>,
     node_to_branch: &mut Option<usize>,
     node_shift_clicked: &mut Option<usize>,
+    author_label_clicked: &mut Option<String>, // Returns model name when AI author label clicked
 ) {
     let Some(node) = tree.nodes.get(&node_id) else { return };
     let painter = ui.painter();
@@ -1856,23 +1905,89 @@ fn draw_node(
         egui::epaint::StrokeKind::Outside,
     )));
 
-    // Draw author label
-    let author_label = match &node.message.author {
-        Author::User => "User".to_string(),
-        Author::Ai(model) => model.clone(),
-        Author::System => "System".to_string(),
+    // Draw author label (clickable for AI nodes to edit persona)
+    let (author_label, is_ai_node) = match &node.message.author {
+        Author::User => ("User".to_string(), false),
+        Author::Ai(model) => (model.clone(), true),
+        Author::System => ("System".to_string(), false),
     };
     let label_pos = egui::Pos2::new(
         node_rect.left() + 8.0 * canvas.zoom,
         node_rect.top() + 6.0 * canvas.zoom,
     );
-    painter.text(
+
+    // Calculate approximate label width for interaction area
+    let font_size = 10.0 * canvas.zoom;
+    let label_width = author_label.len() as f32 * font_size * 0.6;
+    let label_height = font_size * 1.2;
+    let label_rect = egui::Rect::from_min_size(
         label_pos,
-        egui::Align2::LEFT_TOP,
-        &author_label,
-        egui::FontId::proportional(10.0 * canvas.zoom),
-        egui::Color32::from_gray(150),
+        egui::Vec2::new(label_width, label_height),
     );
+
+    // Make author label clickable for AI nodes
+    if is_ai_node {
+        let author_response = ui.interact(
+            label_rect,
+            ui.id().with("author_label").with(node_id),
+            egui::Sense::click(),
+        );
+
+        let label_color = if author_response.hovered() {
+            egui::Color32::from_rgb(130, 170, 220) // Highlight on hover
+        } else {
+            egui::Color32::from_gray(150)
+        };
+
+        painter.text(
+            label_pos,
+            egui::Align2::LEFT_TOP,
+            &author_label,
+            egui::FontId::proportional(font_size),
+            label_color,
+        );
+
+        if author_response.clicked() {
+            if let Author::Ai(model) = &node.message.author {
+                *author_label_clicked = Some(model.clone());
+            }
+        }
+        author_response.on_hover_text("Click to edit persona");
+    } else {
+        painter.text(
+            label_pos,
+            egui::Align2::LEFT_TOP,
+            &author_label,
+            egui::FontId::proportional(font_size),
+            egui::Color32::from_gray(150),
+        );
+    }
+
+    // Draw brief indicator if this AI response had a brief
+    if node.brief.is_some() {
+        let brief_x = label_pos.x + label_width + 6.0 * canvas.zoom;
+        let brief_pos = egui::Pos2::new(brief_x, label_pos.y);
+        painter.text(
+            brief_pos,
+            egui::Align2::LEFT_TOP,
+            "📋",
+            egui::FontId::proportional(font_size * 0.9),
+            egui::Color32::from_gray(180),
+        );
+        // Add hover text for the brief indicator
+        let brief_rect = egui::Rect::from_min_size(
+            brief_pos,
+            egui::Vec2::new(font_size, font_size),
+        );
+        let brief_response = ui.interact(
+            brief_rect,
+            ui.id().with("brief_indicator").with(node_id),
+            egui::Sense::hover(),
+        );
+        if let Some(brief_text) = &node.brief {
+            brief_response.on_hover_text(format!("Brief: {}", brief_text));
+        }
+    }
 
     // Draw text content
     let text_pos = egui::Pos2::new(
@@ -2078,6 +2193,13 @@ fn draw_input_bubble(
     available_models: &[String],
     selected_participant: &mut Option<String>,
     is_new_branch: bool,
+    // Persona/Brief editing state
+    tree: &ConversationTree,
+    editing_persona: &mut Option<ParticipantId>,
+    persona_buffer: &mut String,
+    editing_brief: &mut bool,
+    brief_buffer: &mut String,
+    pending_briefs: &std::collections::HashMap<ParticipantId, String>,
 ) -> Option<egui::Vec2> {
     let painter = ui.painter();
 
@@ -2191,6 +2313,42 @@ fn draw_input_bubble(
                         }
                     }
                 });
+
+            // Show Persona and Brief buttons when an AI is selected
+            if is_ai_participant {
+                ui.horizontal(|ui| {
+                    if ui.small_button("📝 Persona").clicked() {
+                        // Open persona editor for the selected AI
+                        if let Some(model) = selected_participant.as_ref() {
+                            let participant_id = Participant::ai_id(model);
+                            // Load current persona into buffer
+                            if let Some(participant) = tree.get_participant(&participant_id) {
+                                *persona_buffer = participant.get_persona().unwrap_or("").to_string();
+                            }
+                            *editing_persona = Some(participant_id);
+                        }
+                    }
+                    if ui.small_button("💬 Brief").clicked() {
+                        // Open brief editor
+                        *editing_brief = true;
+                        // Load existing pending brief if any
+                        if let Some(model) = selected_participant.as_ref() {
+                            let participant_id = Participant::ai_id(model);
+                            if let Some(existing_brief) = pending_briefs.get(&participant_id) {
+                                *brief_buffer = existing_brief.clone();
+                            }
+                        }
+                    }
+
+                    // Show indicator if there's a pending brief
+                    if let Some(model) = selected_participant.as_ref() {
+                        let participant_id = Participant::ai_id(model);
+                        if pending_briefs.contains_key(&participant_id) {
+                            ui.label(egui::RichText::new("(brief set)").weak().small());
+                        }
+                    }
+                });
+            }
 
             ui.add_space(4.0);
 
@@ -2536,37 +2694,51 @@ fn canvas_mindmap_ui(
                                 continue;
                             }
 
-                            // Draw participant chip with X button
+                            // Extract data we need before borrowing mutably in closure
+                            let display_name = participant.display_name.clone();
+                            let current_persona = participant.get_persona().unwrap_or("").to_string();
                             let chip_color = egui::Color32::from_rgb(
                                 participant.color[0],
                                 participant.color[1],
                                 participant.color[2],
                             );
+                            let pid = participant_id.clone();
 
-                            egui::Frame::new()
+                            let chip_response = egui::Frame::new()
                                 .fill(chip_color)
                                 .inner_margin(egui::vec2(4.0, 2.0))
                                 .corner_radius(4.0)
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                        ui.add(
+                                        // Make the label itself clickable (for persona editing)
+                                        let label_response = ui.add(
                                             egui::Label::new(
-                                                egui::RichText::new(&participant.display_name)
+                                                egui::RichText::new(&display_name)
                                                     .small()
                                                     .color(egui::Color32::WHITE)
                                             )
                                             .wrap_mode(egui::TextWrapMode::Extend)
+                                            .sense(egui::Sense::click())
                                         );
+
+                                        // Click on label opens persona editor
+                                        if label_response.clicked() {
+                                            // Load current persona into buffer
+                                            chat.persona_edit_buffer = current_persona.clone();
+                                            chat.editing_persona = Some(pid.clone());
+                                        }
+                                        label_response.on_hover_text("Click to edit persona");
+
                                         if ui.small_button("×")
                                             .on_hover_text("Remove from branch")
                                             .clicked()
                                         {
-                                            participant_to_remove = Some(participant_id.clone());
+                                            participant_to_remove = Some(pid.clone());
                                         }
                                     });
                                 })
-                                .response
-                                .on_hover_text(&participant.display_name);
+                                .response;
+                            chip_response.on_hover_text(&display_name);
 
                             ui.add_space(4.0);
                         }
@@ -2590,11 +2762,26 @@ fn canvas_mindmap_ui(
                             std::collections::HashSet::new()
                         };
 
+                    // Check for shift key to open persona popup
+                    let shift_held = ui.input(|i| i.modifiers.shift);
+
                     for model in &available_models.models {
                         let ai_id = Participant::ai_id(model);
                         if !current_participants.contains(&ai_id) {
-                            if ui.selectable_label(false, model).clicked() {
-                                model_to_add = Some(model.clone());
+                            let label = if shift_held {
+                                format!("{} (+ persona)", model)
+                            } else {
+                                model.clone()
+                            };
+                            if ui.selectable_label(false, label).clicked() {
+                                if shift_held {
+                                    // Shift+click: show persona popup first
+                                    chat.pending_ai_add = Some(model.clone());
+                                    chat.persona_edit_buffer.clear();
+                                } else {
+                                    // Normal click: add immediately with default persona
+                                    model_to_add = Some(model.clone());
+                                }
                             }
                         }
                     }
@@ -2744,6 +2931,7 @@ fn canvas_mindmap_ui(
         let mut node_to_stop: Option<usize> = None;
         let mut node_to_branch: Option<usize> = None;
         let mut node_shift_clicked: Option<usize> = None;
+        let mut author_label_clicked: Option<String> = None;
         for (node_id, world_pos) in &positions {
             let is_selected = chat.tree.ai_response_target == Some(*node_id);
             let is_streaming = channel.active_streams.contains_key(node_id);
@@ -2761,7 +2949,18 @@ fn canvas_mindmap_ui(
                 &mut node_to_stop,
                 &mut node_to_branch,
                 &mut node_shift_clicked,
+                &mut author_label_clicked,
             );
+        }
+
+        // Handle author label click - open persona editor for AI participant
+        if let Some(model) = author_label_clicked {
+            let participant_id = Participant::ai_id(&model);
+            // Load current persona into buffer
+            if let Some(participant) = chat.tree.get_participant(&participant_id) {
+                chat.persona_edit_buffer = participant.get_persona().unwrap_or("").to_string();
+            }
+            chat.editing_persona = Some(participant_id);
         }
 
         // Handle stop request for a specific streaming node
@@ -2835,7 +3034,18 @@ fn canvas_mindmap_ui(
             };
 
             // Destructure to allow borrowing multiple fields mutably
-            let ChatState { input, input_participant, pending_references, .. } = &mut *chat;
+            let ChatState {
+                input,
+                input_participant,
+                pending_references,
+                editing_persona,
+                persona_edit_buffer,
+                editing_brief,
+                brief_edit_buffer,
+                pending_briefs,
+                tree,
+                ..
+            } = &mut *chat;
             input_drag_delta = draw_input_bubble(
                 ui,
                 &canvas,
@@ -2845,6 +3055,12 @@ fn canvas_mindmap_ui(
                 &available_models.models,
                 input_participant,
                 is_new_branch,
+                tree,
+                editing_persona,
+                persona_edit_buffer,
+                editing_brief,
+                brief_edit_buffer,
+                pending_briefs,
             );
 
             // Draw pending references indicator
@@ -3064,15 +3280,30 @@ fn canvas_mindmap_ui(
                 let model = ai_model.clone();
                 let claude_api_key = config.claude_api_key.clone();
 
+                // Look up persona from AI participant
+                let ai_participant_id = Participant::ai_id(&ai_model);
+                let persona: Option<String> = chat.tree.get_participant(&ai_participant_id)
+                    .and_then(|p| p.get_persona().map(|s| s.to_string()));
+
+                // Get and consume pending brief for this AI
+                let brief: Option<String> = chat.pending_briefs.remove(&ai_participant_id);
+
+                // Store brief in the AI node if there was one
+                if brief.is_some() {
+                    if let Some(ai_node) = chat.tree.nodes.get_mut(&ai_node_id) {
+                        ai_node.brief = brief.clone();
+                    }
+                }
+
                 let task = rt.0.spawn(async move {
                     let result = if is_claude_model(&model) {
                         if let Some(api_key) = claude_api_key {
-                            send_to_claude(&history, &model, &api_key, ai_node_id, &reply_sender).await
+                            send_to_claude(&history, &model, &api_key, ai_node_id, &reply_sender, persona.as_deref(), brief.as_deref()).await
                         } else {
                             Err("Claude API key not configured".into())
                         }
                     } else {
-                        send_to_ollama(&history, &model, ai_node_id, &reply_sender).await
+                        send_to_ollama(&history, &model, ai_node_id, &reply_sender, persona.as_deref(), brief.as_deref()).await
                     };
 
                     if let Err(e) = result {
@@ -3104,7 +3335,7 @@ fn canvas_mindmap_ui(
                             .filter_map(|pid| {
                                 chat.tree.get_participant(pid)
                                     .and_then(|p| match &p.kind {
-                                        ParticipantKind::AI { model } => Some(model.clone()),
+                                        ParticipantKind::AI { model, .. } => Some(model.clone()),
                                         _ => None,
                                     })
                             })
@@ -3184,15 +3415,29 @@ fn canvas_mindmap_ui(
                     let history_clone = history.clone();
                     let api_key_clone = claude_api_key.clone();
 
+                    // Look up persona from AI participant
+                    let persona: Option<String> = chat.tree.get_participant(&ai_participant_id)
+                        .and_then(|p| p.get_persona().map(|s| s.to_string()));
+
+                    // Get and consume pending brief for this AI
+                    let brief: Option<String> = chat.pending_briefs.remove(&ai_participant_id);
+
+                    // Store brief in the AI node if there was one
+                    if brief.is_some() {
+                        if let Some(ai_node) = chat.tree.nodes.get_mut(&ai_node_id) {
+                            ai_node.brief = brief.clone();
+                        }
+                    }
+
                     let task = rt.0.spawn(async move {
                         let result = if is_claude_model(&model_clone) {
                             if let Some(api_key) = api_key_clone {
-                                send_to_claude(&history_clone, &model_clone, &api_key, ai_node_id, &reply_sender).await
+                                send_to_claude(&history_clone, &model_clone, &api_key, ai_node_id, &reply_sender, persona.as_deref(), brief.as_deref()).await
                             } else {
                                 Err("Claude API key not configured".into())
                             }
                         } else {
-                            send_to_ollama(&history_clone, &model_clone, ai_node_id, &reply_sender).await
+                            send_to_ollama(&history_clone, &model_clone, ai_node_id, &reply_sender, persona.as_deref(), brief.as_deref()).await
                         };
 
                         if let Err(e) = result {
@@ -3230,6 +3475,116 @@ fn canvas_mindmap_ui(
             }
         }
     });
+
+    // Persona/Brief Editor Popup
+    render_editor_popup(ctx, &mut chat);
+}
+
+/// Render the persona or brief editor popup if active
+fn render_editor_popup(ctx: &egui::Context, chat: &mut ChatState) {
+    // Determine what we're editing
+    let (is_open, title, placeholder) = if chat.editing_persona.is_some() {
+        (true, "Edit Persona", "Describe the AI's role, personality, or behavior...")
+    } else if chat.editing_brief {
+        (true, "Add Brief", "Give specific instructions for this response...")
+    } else if chat.pending_ai_add.is_some() {
+        (true, "Set Persona for New AI", "Describe the AI's role (or leave empty for default)...")
+    } else {
+        (false, "", "")
+    };
+
+    if !is_open {
+        return;
+    }
+
+    egui::Window::new(title)
+        .collapsible(false)
+        .resizable(true)
+        .default_size([400.0, 200.0])
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.vertical(|ui| {
+                // Get the appropriate buffer
+                let buffer = if chat.editing_persona.is_some() || chat.pending_ai_add.is_some() {
+                    &mut chat.persona_edit_buffer
+                } else {
+                    &mut chat.brief_edit_buffer
+                };
+
+                // Text area
+                ui.add(
+                    egui::TextEdit::multiline(buffer)
+                        .hint_text(placeholder)
+                        .desired_rows(6)
+                        .desired_width(f32::INFINITY)
+                );
+
+                ui.add_space(8.0);
+
+                // Buttons
+                ui.horizontal(|ui| {
+                    if ui.button("Save").clicked() {
+                        // Handle save based on what we're editing
+                        if let Some(participant_id) = chat.editing_persona.take() {
+                            // Update existing participant's persona
+                            let persona = if chat.persona_edit_buffer.trim().is_empty() {
+                                None
+                            } else {
+                                Some(chat.persona_edit_buffer.clone())
+                            };
+                            if let Some(participant) = chat.tree.get_participant_mut(&participant_id) {
+                                participant.set_persona(persona);
+                            }
+                            chat.persona_edit_buffer.clear();
+                        } else if let Some(model) = chat.pending_ai_add.take() {
+                            // Add new AI with persona
+                            let persona = if chat.persona_edit_buffer.trim().is_empty() {
+                                None
+                            } else {
+                                Some(chat.persona_edit_buffer.clone())
+                            };
+                            let participant = Participant::ai_with_persona(&model, persona);
+                            let participant_id = participant.id.clone();
+                            chat.tree.ensure_participant(participant);
+                            // Add to current branch
+                            if let Some(branch_id) = chat.tree.active_branch {
+                                if let Some(branch) = chat.tree.get_branch_mut(branch_id) {
+                                    if !branch.participants.contains(&participant_id) {
+                                        branch.participants.push(participant_id);
+                                    }
+                                }
+                            }
+                            chat.persona_edit_buffer.clear();
+                        } else if chat.editing_brief {
+                            // Save brief for the currently selected AI participant
+                            if let Some(model) = &chat.input_participant {
+                                let participant_id = Participant::ai_id(model);
+                                if !chat.brief_edit_buffer.trim().is_empty() {
+                                    chat.pending_briefs.insert(participant_id, chat.brief_edit_buffer.clone());
+                                }
+                            }
+                            chat.brief_edit_buffer.clear();
+                            chat.editing_brief = false;
+                        }
+                    }
+
+                    if ui.button("Cancel").clicked() {
+                        chat.editing_persona = None;
+                        chat.pending_ai_add = None;
+                        chat.editing_brief = false;
+                        chat.persona_edit_buffer.clear();
+                        chat.brief_edit_buffer.clear();
+                    }
+
+                    // Show default persona hint for persona editing
+                    if chat.editing_persona.is_some() || chat.pending_ai_add.is_some() {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(egui::RichText::new("Empty = default (helpful AI assistant)").weak().small());
+                        });
+                    }
+                });
+            });
+        });
 }
 
 /// Load transcript from a JSON file
@@ -3415,8 +3770,11 @@ async fn fetch_ollama_models() -> Result<Vec<String>, Box<dyn std::error::Error 
     Ok(models)
 }
 
-/// System prompt that instructs AI models how to format their responses
-const SYSTEM_PROMPT: &str = r#"You are a helpful AI assistant. When providing code or structured output, follow these guidelines:
+/// Default persona for AI participants who don't have a custom persona set
+const DEFAULT_AI_PERSONA: &str = "You are a helpful AI assistant.";
+
+/// Formatting instructions that are always included in the system prompt
+const SYSTEM_PROMPT_FORMATTING: &str = r#"When providing code or structured output, follow these guidelines:
 
 1. **Code blocks**: Always use fenced code blocks with the language identifier:
    ```python
@@ -3441,18 +3799,34 @@ const SYSTEM_PROMPT: &str = r#"You are a helpful AI assistant. When providing co
 
 Be concise, accurate, and helpful."#;
 
+/// Build a complete system prompt from persona (persistent) and brief (one-off)
+fn build_system_prompt(persona: Option<&str>, brief: Option<&str>) -> String {
+    let persona_text = persona.unwrap_or(DEFAULT_AI_PERSONA);
+    let mut prompt = format!("{}\n\n{}", persona_text, SYSTEM_PROMPT_FORMATTING);
+
+    if let Some(brief_text) = brief {
+        prompt.push_str("\n\n## Special Instructions for This Response\n\n");
+        prompt.push_str(brief_text);
+    }
+
+    prompt
+}
+
 async fn send_to_ollama(
     history: &[ChatMessage],
     model: &str,
     target_ai_node: usize,
     reply_sender: &tokio::sync::mpsc::UnboundedSender<StreamMessage>,
+    persona: Option<&str>,
+    brief: Option<&str>,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     let client = reqwest::Client::new();
     let full_prompt = build_conversation_prompt(history);
+    let system_prompt = build_system_prompt(persona, brief);
 
     let payload = serde_json::json!({
         "model": model,
-        "system": SYSTEM_PROMPT,
+        "system": system_prompt,
         "prompt": full_prompt,
         "stream": true
     });
@@ -3539,8 +3913,11 @@ async fn send_to_claude(
     api_key: &str,
     target_ai_node: usize,
     reply_sender: &tokio::sync::mpsc::UnboundedSender<StreamMessage>,
+    persona: Option<&str>,
+    brief: Option<&str>,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     let client = reqwest::Client::new();
+    let system_prompt = build_system_prompt(persona, brief);
 
     // Build messages array for Claude API
     let mut messages: Vec<serde_json::Value> = Vec::new();
@@ -3569,7 +3946,7 @@ async fn send_to_claude(
     let payload = serde_json::json!({
         "model": model,
         "max_tokens": 8192,
-        "system": SYSTEM_PROMPT,
+        "system": system_prompt,
         "messages": messages,
         "stream": true
     });
