@@ -31,7 +31,7 @@ use tokio::runtime::Runtime;
 
 // TODO Artifacts panel needs close button. Line length should not limit minimum width.
 // TODO Scrolling within bubbles: Nodes with long text should only grow to a maximum size (80 lines, for example), then it should scroll the text when the user uses the mouse wheel or arrow keys while hovering over the selected(!) bubble. If the user selects a bubble and presses Enter, the bubble should change to text mode and allow selection and scrolling. There should still be a way to expand to full size (like select -> 80 lines, double click or shift+click -> expand to full height.
-// TODO Zoom should respect drawing area (no overlap with menu bar and artifacts area. Especially the input node is not behaving correctly, not only when it comes to respecting the drawing area.
+// TODO Input node is not behaving correctly, not only when it comes to respecting the drawing area.
 // TODO Delete branches
 // TODO Delete should only delete the selected node, the children should be connected to the deleted node's parent. To delete the whole "branch", Command+Click the delete button.
 // TODO Refactor -> break up the huge functions into smaller functions that separate UI from behavior; split into separate files; remove duplications; remove unused functions etc.; rename functions, fields, structures; should we use a different data structure for the tree, like a DAG?
@@ -45,7 +45,7 @@ use tokio::runtime::Runtime;
 // TODO Use Bevy UI instead of egui
 // TODO Copy node text to clipboard button
 // TODO Show minimap of the whole conversation tree
-// TODO Show sidebar with hints for branches (like "breakpoints" for branches, bubble for system message etc.), Scrolling over sidebar shows branches' and nodes' content in "tooltip" window
+// TODO Show sidebar with hints for branches (like "bookmark" for branches, bubble for system message etc.), Scrolling over sidebar shows branches' and nodes' content in "tooltip" window
 // TODO Animate branch selection change (fade/slide of small bubbles).
 // TODO Change branch connector color based on author or message type.
 // TODO Show tooltips with the first line of the sibling branch when hovering a small branch selector bubble.
@@ -2290,15 +2290,6 @@ fn draw_connections(
     }
 }
 
-/// Truncate text to a maximum number of characters
-fn truncate_text(text: &str, max_chars: usize) -> String {
-    if text.len() <= max_chars {
-        text.to_string()
-    } else {
-        format!("{}...", &text.chars().take(max_chars).collect::<String>())
-    }
-}
-
 /// Convert language identifier to file extension
 fn language_to_extension(lang: &str) -> &'static str {
     match lang.to_lowercase().as_str() {
@@ -2732,15 +2723,20 @@ fn draw_node(
         // For selected nodes, use the pre-computed galley (node sized to fit)
         painter.galley(text_pos, galley, egui::Color32::WHITE);
     } else {
-        // For non-selected nodes, show truncated preview
-        let preview = truncate_text(&node.message.body, 80);
-        painter.text(
-            text_pos,
-            egui::Align2::LEFT_TOP,
-            &preview,
+        // For non-selected nodes, truncate and use width-constrained layout
+        let available_width = scaled_width - 16.0 * canvas.zoom;
+        let preview: String = if node.message.body.chars().count() > 120 {
+            format!("{}...", node.message.body.chars().take(120).collect::<String>())
+        } else {
+            node.message.body.clone()
+        };
+        let galley = painter.layout(
+            preview,
             egui::FontId::proportional(12.0 * canvas.zoom),
             egui::Color32::WHITE,
+            available_width,
         );
+        painter.galley(text_pos, galley, egui::Color32::WHITE);
     }
 
     // Handle interactions
@@ -3359,7 +3355,8 @@ fn canvas_mindmap_ui(
             });
     }
 
-    egui::CentralPanel::default().show(ctx, |ui| {
+    // Toolbar panel (protected from canvas drawing over it)
+    egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
         // Top bar with controls
         ui.horizontal(|ui| {
             // Show Stop button if any streams are active; stop all streams when clicked
@@ -3714,9 +3711,10 @@ fn canvas_mindmap_ui(
                 });
             }
         }
+    });
 
-        ui.separator();
-
+    // Canvas panel
+    egui::CentralPanel::default().show(ctx, |ui| {
         // Canvas area
         let canvas_rect = ui.available_rect_before_wrap();
         let response = ui.allocate_rect(canvas_rect, egui::Sense::click_and_drag());
