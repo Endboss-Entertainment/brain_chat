@@ -22,11 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::runtime::Runtime;
 
-/// Global flag set by Ctrl+C handler
-static CTRL_C_PRESSED: AtomicBool = AtomicBool::new(false);
-
-// TODO Let the AIs talk without intervening. The UI should be similar to the persona UI: Checkboxes "respond automatically" in toolbar and on AI bubbles, and when creating the model to switch auto-response mode on/off. Stop buttons can be used as usual to stop single responses.
-// TODO Readme: 100% vibe coded -> I have to decline responsibility for architecture etc. Intended for mindmapping, idea generation and validation, roleplaying, language training, etc. UI is very basic (clunky and ugly, in places even buggy) -> improvements welcome (design and implementation).
+// TODO Readme: 100% vibe coded -> I have to deny responsibility for architecture etc. Intended for mindmapping, idea generation and validation, roleplaying, language training, etc. UI is very basic (clunky and ugly, in places even buggy) -> improvements welcome (design and implementation).
 // TODO Server: List available rooms to select when connecting
 // TODO Server: Room secrets
 
@@ -36,7 +32,7 @@ static CTRL_C_PRESSED: AtomicBool = AtomicBool::new(false);
 // TODO Delete branches
 // TODO Buttons currently show a "?", for example delete should have "X"
 // TODO Delete should only delete the selected node, the children should be connected to the deleted node's parent. To delete the whole "branch", Command+Click the delete button.
-// TODO Refactor -> break up the huge functions into smaller functions that separate UI from behavior, remove duplications, remove unused functions etc., rename functions, fields, structures; should we use a different data structure for the tree, like a DAG?
+// TODO Refactor -> break up the huge functions into smaller functions that separate UI from behavior; split into separate files; remove duplications; remove unused functions etc.; rename functions, fields, structures; should we use a different data structure for the tree, like a DAG?
 // TODO Cleanup: Add documentation. ...
 
 // TODO Start Ollama if it is not running yet
@@ -71,6 +67,9 @@ static CTRL_C_PRESSED: AtomicBool = AtomicBool::new(false);
 // TODO Support image generation (show output in separate window and thumbnail in chat)
 // TODO Support 3D model generation (show output in separate window and thumbnail in chat)
 // TODO Support Makers: game generation, 3D model generation, sound generation, music generation, electronics (schematics, PCB layouts), product design (casing/hulls, textures/etchings, materials), ...
+
+/// Global flag set by Ctrl+C handler
+static CTRL_C_PRESSED: AtomicBool = AtomicBool::new(false);
 
 /// Command line arguments for the application
 #[derive(Parser, Debug)]
@@ -223,15 +222,35 @@ type ClientMap = Arc<TokioMutex<std::collections::HashMap<String, ClientConn>>>;
 async fn run_server(addr: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let listener = TcpListener::bind(addr).await?;
     println!("Server listening on {}", addr);
+    println!("Press Ctrl-C to stop the server");
 
     let clients: ClientMap = Arc::new(TokioMutex::new(std::collections::HashMap::new()));
 
     loop {
-        let (socket, peer_addr) = listener.accept().await?;
-        println!("New connection from {}", peer_addr);
-        let clients = clients.clone();
-        tokio::spawn(handle_client(socket, clients));
+        tokio::select! {
+            result = listener.accept() => {
+                match result {
+                    Ok((socket, peer_addr)) => {
+                        println!("New connection from {}", peer_addr);
+                        let clients = clients.clone();
+                        tokio::spawn(handle_client(socket, clients));
+                    }
+                    Err(e) => {
+                        eprintln!("Accept error: {}", e);
+                    }
+                }
+            }
+            _ = tokio::signal::ctrl_c() => {
+                println!("\nShutting down server...");
+                break;
+            }
+        }
     }
+
+    // Drop the listener explicitly to release the socket
+    drop(listener);
+    println!("Server stopped.");
+    Ok(())
 }
 
 /// Handle a single client connection
@@ -1206,6 +1225,8 @@ enum ParticipantKind {
         model: String,
         #[serde(default)]
         persona: Option<String>,
+        #[serde(default)]
+        auto_respond: bool,
     },
     RemoteUser {
         /// Server address this user is connected through
@@ -1242,7 +1263,7 @@ impl Participant {
         Self {
             id: Self::ai_id(model),
             display_name: model.to_string(),
-            kind: ParticipantKind::AI { model: model.to_string(), persona },
+            kind: ParticipantKind::AI { model: model.to_string(), persona, auto_respond: false },
             color: [80, 130, 180], // Blue
         }
     }
@@ -1263,6 +1284,21 @@ impl Participant {
     fn set_persona(&mut self, new_persona: Option<String>) {
         if let ParticipantKind::AI { persona, .. } = &mut self.kind {
             *persona = new_persona;
+        }
+    }
+
+    /// Get auto-respond setting for an AI participant
+    fn get_auto_respond(&self) -> bool {
+        match &self.kind {
+            ParticipantKind::AI { auto_respond, .. } => *auto_respond,
+            _ => false,
+        }
+    }
+
+    /// Set auto-respond setting for an AI participant
+    fn set_auto_respond(&mut self, value: bool) {
+        if let ParticipantKind::AI { auto_respond, .. } = &mut self.kind {
+            *auto_respond = value;
         }
     }
 
@@ -1368,6 +1404,8 @@ struct ChatState {
     persona_edit_buffer: String,
     /// Model pending add (waiting for persona input via shift+click)
     pending_ai_add: Option<String>,
+    /// Auto-respond setting for pending AI add
+    pending_ai_auto_respond: bool,
     /// Currently editing brief (one-off instruction)
     editing_brief: bool,
     /// Which participant we're editing the brief for
@@ -1388,6 +1426,8 @@ struct ChatState {
     connect_status: Option<String>,
     /// Pending disconnect request (will send Leaving message and disconnect)
     pending_disconnect: bool,
+    /// Pending auto-response triggers: (parent_node_id, model_name, branch_id)
+    pending_auto_responses: Vec<(usize, String, usize)>,
 }
 
 impl ChatState {
@@ -1487,6 +1527,7 @@ impl Default for ChatState {
             editing_persona: None,
             persona_edit_buffer: String::new(),
             pending_ai_add: None,
+            pending_ai_auto_respond: false,
             editing_brief: false,
             editing_brief_for: None,
             brief_edit_buffer: String::new(),
@@ -1497,6 +1538,7 @@ impl Default for ChatState {
             pending_connect: None,
             connect_status: None,
             pending_disconnect: false,
+            pending_auto_responses: Vec::new(),
         }
     }
 }
@@ -2498,6 +2540,7 @@ fn draw_node(
     node_shift_clicked: &mut Option<usize>,
     author_label_clicked: &mut Option<String>, // Returns model name when AI author label clicked (persona)
     brief_button_clicked: &mut Option<String>, // Returns model name when AI brief button clicked
+    auto_respond_toggled: &mut Option<String>, // Returns model name when AI auto-respond button clicked
     local_username: &str, // Username for local user display
 ) {
     let Some(node) = tree.nodes.get(&node_id) else { return };
@@ -2575,7 +2618,18 @@ fn draw_node(
     let button_size = font_size * 1.2;
     let mut persona_rect: Option<egui::Rect> = None;
     let mut brief_btn_rect: Option<egui::Rect> = None;
+    let mut auto_respond_rect: Option<egui::Rect> = None;
     let mut indicator_rect: Option<egui::Rect> = None;
+
+    // Get participant's auto_respond state for icon selection
+    let participant_auto_respond = if let Author::Ai(model) = &node.message.author {
+        let pid = Participant::ai_id(model);
+        tree.get_participant(&pid)
+            .map(|p| p.get_auto_respond())
+            .unwrap_or(false)
+    } else {
+        false
+    };
 
     // Draw author label and button icons for AI nodes (interactions registered later)
     if is_ai_node {
@@ -2618,6 +2672,27 @@ fn draw_node(
             "💬",
             egui::FontId::proportional(font_size * 0.9),
             egui::Color32::from_gray(160),
+        );
+        button_x += button_size + 2.0 * canvas.zoom;
+
+        // 🔄/⏸ Auto-respond toggle button
+        let auto_respond_pos = egui::Pos2::new(button_x, label_pos.y);
+        auto_respond_rect = Some(egui::Rect::from_min_size(
+            auto_respond_pos,
+            egui::Vec2::new(button_size, button_size),
+        ));
+        let auto_icon = if participant_auto_respond { "🔄" } else { "⏸" };
+        let auto_color = if participant_auto_respond {
+            egui::Color32::from_rgb(100, 200, 100) // Green when active
+        } else {
+            egui::Color32::from_gray(160)
+        };
+        painter.text(
+            auto_respond_pos,
+            egui::Align2::LEFT_TOP,
+            auto_icon,
+            egui::FontId::proportional(font_size * 0.9),
+            auto_color,
         );
         button_x += button_size + 2.0 * canvas.zoom;
 
@@ -2692,7 +2767,8 @@ fn draw_node(
         pos.distance(delete_button_pos) <= button_radius ||
         pos.distance(branch_button_pos) <= button_radius ||
         persona_rect.map(|r| r.contains(pos)).unwrap_or(false) ||
-        brief_btn_rect.map(|r| r.contains(pos)).unwrap_or(false)
+        brief_btn_rect.map(|r| r.contains(pos)).unwrap_or(false) ||
+        auto_respond_rect.map(|r| r.contains(pos)).unwrap_or(false)
     }).unwrap_or(false);
 
     // Check for any click (primary or with modifiers), but not on buttons
@@ -2868,6 +2944,25 @@ fn draw_node(
             }
         }
         brief_response.on_hover_text("Add briefing for next response");
+    }
+
+    if let Some(rect) = auto_respond_rect {
+        let auto_response = ui.interact(
+            rect,
+            ui.id().with("auto_respond_btn").with(node_id),
+            egui::Sense::click(),
+        );
+        if auto_response.clicked() {
+            if let Author::Ai(model) = &node.message.author {
+                *auto_respond_toggled = Some(model.clone());
+            }
+        }
+        let hover_text = if participant_auto_respond {
+            "Disable auto-respond"
+        } else {
+            "Enable auto-respond"
+        };
+        auto_response.on_hover_text(hover_text);
     }
 
     if let Some(rect) = indicator_rect {
@@ -3138,6 +3233,11 @@ fn canvas_mindmap_ui(
         Err(_) => return,
     };
 
+    // Request continuous repaint when there's activity
+    if !channel.active_streams.is_empty() || canvas.layout_dirty || !chat.pending_auto_responses.is_empty() {
+        ctx.request_repaint();
+    }
+
     // Determine which node should have the input (not a streaming node)
     let input_target = chat.tree.ai_response_target.filter(|&id| {
         // Don't show input on nodes that are currently receiving a stream
@@ -3391,7 +3491,7 @@ fn canvas_mindmap_ui(
             ui.label("Participants:");
 
             // Collect local AI participants from branch
-            let mut local_ai_models: Vec<(ParticipantId, String, String, [u8; 3])> = Vec::new(); // (id, display_name, persona, color)
+            let mut local_ai_models: Vec<(ParticipantId, String, String, bool, [u8; 3])> = Vec::new(); // (id, display_name, persona, auto_respond, color)
 
             if let Some(branch_id) = chat.tree.active_branch {
                 if let Some(branch) = chat.tree.get_branch(branch_id) {
@@ -3402,6 +3502,7 @@ fn canvas_mindmap_ui(
                                     participant_id.clone(),
                                     participant.display_name.clone(),
                                     participant.get_persona().unwrap_or("").to_string(),
+                                    participant.get_auto_respond(),
                                     participant.color,
                                 ));
                             }
@@ -3410,12 +3511,16 @@ fn canvas_mindmap_ui(
                 }
             }
 
+            // Track auto-respond changes to apply after the loop
+            let mut auto_respond_changes: Vec<(ParticipantId, bool)> = Vec::new();
+
             // Display local AI models as individual chips with full controls
-            for (pid, display_name, current_persona, color) in &local_ai_models {
+            for (pid, display_name, current_persona, current_auto_respond, color) in &local_ai_models {
                 let chip_color = egui::Color32::from_rgb(color[0], color[1], color[2]);
                 let pid_clone = pid.clone();
                 let pid_clone2 = pid.clone();
                 let pid_clone3 = pid.clone();
+                let pid_clone4 = pid.clone();
                 let current_persona_clone = current_persona.clone();
 
                 egui::Frame::new()
@@ -3424,6 +3529,15 @@ fn canvas_mindmap_ui(
                     .corner_radius(4.0)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
+                            // Auto-respond checkbox
+                            let mut auto_respond = *current_auto_respond;
+                            if ui.checkbox(&mut auto_respond, "")
+                                .on_hover_text("Auto-respond to messages")
+                                .changed()
+                            {
+                                auto_respond_changes.push((pid_clone4.clone(), auto_respond));
+                            }
+
                             // Model name label
                             ui.add(
                                 egui::Label::new(
@@ -3468,6 +3582,13 @@ fn canvas_mindmap_ui(
                         });
                     });
                 ui.add_space(4.0);
+            }
+
+            // Apply auto-respond changes after the loop
+            for (pid, new_value) in auto_respond_changes {
+                if let Some(participant) = chat.tree.get_participant_mut(&pid) {
+                    participant.set_auto_respond(new_value);
+                }
             }
 
             // Show auto-add indicator when offline with no AI participants
@@ -3741,6 +3862,7 @@ fn canvas_mindmap_ui(
         let mut node_shift_clicked: Option<usize> = None;
         let mut author_label_clicked: Option<String> = None;
         let mut brief_button_clicked: Option<String> = None;
+        let mut auto_respond_toggled: Option<String> = None;
         for (node_id, world_pos) in &positions {
             let is_selected = chat.tree.ai_response_target == Some(*node_id);
             let is_streaming = channel.active_streams.contains_key(node_id);
@@ -3760,6 +3882,7 @@ fn canvas_mindmap_ui(
                 &mut node_shift_clicked,
                 &mut author_label_clicked,
                 &mut brief_button_clicked,
+                &mut auto_respond_toggled,
                 // Use connected display name if online, otherwise config username
                 if network_state.connected_to.is_some() { &network_state.local_display_name } else { &config.username },
             );
@@ -3786,6 +3909,15 @@ fn canvas_mindmap_ui(
             }
             chat.editing_brief = true;
             chat.editing_brief_for = Some(participant_id);
+        }
+
+        // Handle auto-respond toggle from AI bubble button
+        if let Some(model) = auto_respond_toggled {
+            let participant_id = Participant::ai_id(&model);
+            if let Some(participant) = chat.tree.get_participant_mut(&participant_id) {
+                let current = participant.get_auto_respond();
+                participant.set_auto_respond(!current);
+            }
         }
 
         // Handle stop request for a specific streaming node
@@ -4354,6 +4486,93 @@ fn canvas_mindmap_ui(
                 chat.input.clear();
             }
         }
+
+        // Process pending auto-responses
+        let pending_responses: Vec<(usize, String, usize)> = chat.pending_auto_responses.drain(..).collect();
+        for (parent_node_id, model, _branch_id) in pending_responses {
+            // Skip if this model already has an active stream for this parent
+            let already_streaming = channel.active_streams.values()
+                .any(|s| s.origin_node == parent_node_id);
+            if already_streaming {
+                continue;
+            }
+
+            // Create AI "thinking" node
+            let ai_node_id = chat.tree.add_message(
+                Some(parent_node_id),
+                ChatMessage::new_ai("...thinking...".to_string(), model.clone())
+            );
+
+            // Update view to follow the auto-responding AI
+            chat.tree.view_path = chat.tree.get_path_ids_to(Some(ai_node_id));
+            chat.tree.set_view(Some(ai_node_id));
+            chat.tree.set_ai_response_target(Some(ai_node_id));
+
+            // Build history for the AI
+            let history = chat.tree.get_path_to(Some(parent_node_id));
+
+            // Get persona from participant
+            let ai_participant_id = Participant::ai_id(&model);
+            let persona: Option<String> = chat.tree.get_participant(&ai_participant_id)
+                .and_then(|p| p.get_persona().map(|s| s.to_string()));
+
+            // Get pending brief (consume it)
+            let brief: Option<String> = chat.pending_briefs.remove(&ai_participant_id);
+
+            // Store brief in the AI node if there was one
+            if brief.is_some() {
+                if let Some(ai_node) = chat.tree.nodes.get_mut(&ai_node_id) {
+                    ai_node.brief = brief.clone();
+                }
+            }
+
+            // Build participants info for multi-participant conversations
+            let participants_info: Option<String> = if chat.tree.participants.len() > 1 {
+                let names: Vec<String> = chat.tree.participants.values()
+                    .map(|p| format!("- {}", p.display_name))
+                    .collect();
+                Some(names.join("\n"))
+            } else {
+                None
+            };
+
+            // Clone values for async task
+            let reply_sender = channel.sender.clone();
+            let model_clone = model.clone();
+            let history_clone = history;
+            let api_key_clone = config.claude_api_key.clone();
+            let username_clone = config.username.clone();
+            let participants_clone = participants_info;
+
+            // Spawn async task
+            let task = runtime.0.spawn(async move {
+                let result = if is_claude_model(&model_clone) {
+                    if let Some(api_key) = api_key_clone {
+                        send_to_claude(&history_clone, &model_clone, &api_key, ai_node_id, &reply_sender, persona.as_deref(), brief.as_deref(), &username_clone, participants_clone.as_deref()).await
+                    } else {
+                        Err("Claude API key not configured".into())
+                    }
+                } else {
+                    send_to_ollama(&history_clone, &model_clone, ai_node_id, &reply_sender, persona.as_deref(), brief.as_deref(), &username_clone, participants_clone.as_deref()).await
+                };
+
+                if let Err(e) = result {
+                    let _ = reply_sender.send(StreamMessage {
+                        target_ai_node: ai_node_id,
+                        content: ChatMessage::new_system(format!("Request error: {}", e)),
+                    });
+                }
+            });
+
+            // Track this stream
+            channel.active_streams.insert(ai_node_id, ActiveStream {
+                origin_node: parent_node_id,
+                task_handle: task.abort_handle(),
+            });
+
+            // Recompute layout
+            compute_tree_layout(&chat.tree, &mut canvas, Some(ai_node_id));
+        }
     });
 
     // Persona/Brief Editor Popup
@@ -4455,6 +4674,12 @@ fn render_editor_popup(ctx: &egui::Context, chat: &mut ChatState) {
                         .desired_width(f32::INFINITY)
                 );
 
+                // Auto-respond checkbox (only when adding new AI)
+                if chat.pending_ai_add.is_some() {
+                    ui.add_space(4.0);
+                    ui.checkbox(&mut chat.pending_ai_auto_respond, "Auto-respond to messages");
+                }
+
                 ui.add_space(8.0);
 
                 // Buttons
@@ -4473,13 +4698,14 @@ fn render_editor_popup(ctx: &egui::Context, chat: &mut ChatState) {
                             }
                             chat.persona_edit_buffer.clear();
                         } else if let Some(model) = chat.pending_ai_add.take() {
-                            // Add new AI with persona
+                            // Add new AI with persona and auto-respond setting
                             let persona = if chat.persona_edit_buffer.trim().is_empty() {
                                 None
                             } else {
                                 Some(chat.persona_edit_buffer.clone())
                             };
-                            let participant = Participant::ai_with_persona(&model, persona);
+                            let mut participant = Participant::ai_with_persona(&model, persona);
+                            participant.set_auto_respond(chat.pending_ai_auto_respond);
                             let participant_id = participant.id.clone();
                             chat.tree.ensure_participant(participant);
                             // Add to current branch
@@ -4491,6 +4717,7 @@ fn render_editor_popup(ctx: &egui::Context, chat: &mut ChatState) {
                                 }
                             }
                             chat.persona_edit_buffer.clear();
+                            chat.pending_ai_auto_respond = false;
                         } else if chat.editing_brief {
                             // Save brief for the specified AI participant
                             if let Some(participant_id) = chat.editing_brief_for.take() {
@@ -4509,6 +4736,7 @@ fn render_editor_popup(ctx: &egui::Context, chat: &mut ChatState) {
                     if ui.button("✕ Cancel").clicked() {
                         chat.editing_persona = None;
                         chat.pending_ai_add = None;
+                        chat.pending_ai_auto_respond = false;
                         chat.editing_brief = false;
                         chat.editing_brief_for = None;
                         chat.persona_edit_buffer.clear();
@@ -5845,6 +6073,45 @@ fn process_network_messages(
                 canvas.layout_dirty = true;
 
                 println!("  -> Added as node {}", local_id);
+
+                // Queue auto-respond triggers for local AIs
+                let auto_triggers: Vec<(usize, String, usize)> = {
+                    let mut triggers = Vec::new();
+                    if let Some(node) = chat.tree.nodes.get(&local_id) {
+                        let msg_author = node.message.author.clone();
+                        println!("  -> Auto-respond check: node branch = {:?}", node.branch);
+                        if let Some(branch_id) = node.branch {
+                            if let Some(branch) = chat.tree.get_branch(branch_id) {
+                                println!("  -> Branch {} has {} participants: {:?}", branch_id, branch.participants.len(), branch.participants);
+                                for participant_id in &branch.participants {
+                                    if let Some(participant) = chat.tree.get_participant(participant_id) {
+                                        if let ParticipantKind::AI { model, auto_respond, .. } = &participant.kind {
+                                            println!("  -> AI participant '{}': auto_respond={}", model, auto_respond);
+                                            if *auto_respond {
+                                                // Don't auto-respond to own message (for remote AI messages)
+                                                if msg_author != Author::Ai(model.clone()) {
+                                                    println!("  -> Triggering auto-respond for '{}'", model);
+                                                    triggers.push((
+                                                        local_id,
+                                                        model.clone(),
+                                                        branch_id,
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                println!("  -> Branch {} not found!", branch_id);
+                            }
+                        } else {
+                            println!("  -> Node has no branch!");
+                        }
+                    }
+                    triggers
+                };
+                println!("  -> Queued {} auto-responses", auto_triggers.len());
+                chat.pending_auto_responses.extend(auto_triggers);
             }
             NetworkMessage::Ping => {
                 // Could send Pong back, but for now just ignore
@@ -5972,6 +6239,36 @@ fn apply_ai_replies(
                         });
                     }
                 }
+
+                // Queue auto-respond triggers for other AIs in the branch
+                let auto_triggers: Vec<(usize, String, usize)> = {
+                    let mut triggers = Vec::new();
+                    if let Some(node) = chat.tree.nodes.get(&target_ai_node) {
+                        let completed_author = node.message.author.clone();
+
+                        // Get all auto-respond AIs in this branch (excluding the one that just finished)
+                        if let Some(branch_id) = node.branch {
+                            if let Some(branch) = chat.tree.get_branch(branch_id) {
+                                for participant_id in &branch.participants {
+                                    if let Some(participant) = chat.tree.get_participant(participant_id) {
+                                        if let ParticipantKind::AI { model, auto_respond: true, .. } = &participant.kind {
+                                            // Don't auto-respond to own message
+                                            if completed_author != Author::Ai(model.clone()) {
+                                                triggers.push((
+                                                    target_ai_node,
+                                                    model.clone(),
+                                                    branch_id,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    triggers
+                };
+                chat.pending_auto_responses.extend(auto_triggers);
             }
 
             _ => {
