@@ -94,6 +94,7 @@ font_size = 18.0
 - `Scroll`: Zoom in/out
 - `Click + Drag`: Pan the canvas
 - `Shift + Click` on node: Add as reference
+- `F12`: Take screenshot (saved to conversation folder)
 
 ### Adding AI Participants
 

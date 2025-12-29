@@ -9,6 +9,7 @@ use bevy::{
     ecs::system::NonSendMarker,
     input::{keyboard::{KeyCode, KeyboardInput}, ButtonInput, ButtonState},
     prelude::*,
+    render::view::screenshot::{save_to_disk, Screenshot},
     tasks::futures_lite::StreamExt,
     window::{Window, WindowPlugin},
     winit::WINIT_WINDOWS,
@@ -95,14 +96,12 @@ struct Args {
 #[derive(Debug, Clone, Deserialize, Serialize, Resource)]
 struct AvailableModels {
     models: Vec<String>,
-    current_model: String,
 }
 
 impl Default for AvailableModels {
     fn default() -> Self {
         Self {
             models: vec!["qwen3-coder:latest".to_string()],
-            current_model: "qwen3-coder:latest".to_string(),
         }
     }
 }
@@ -3219,7 +3218,7 @@ fn canvas_mindmap_ui(
     mut chat: ResMut<ChatState>,
     mut canvas: ResMut<CanvasState>,
     config: Res<Config>,
-    mut available_models: ResMut<AvailableModels>,
+    available_models: ResMut<AvailableModels>,
     mut keyboard_events: MessageReader<KeyboardInput>,
     keys: Res<ButtonInput<KeyCode>>,
     runtime: Res<TokioRuntime>,
@@ -3363,14 +3362,6 @@ fn canvas_mindmap_ui(
     egui::CentralPanel::default().show(ctx, |ui| {
         // Top bar with controls
         ui.horizontal(|ui| {
-            egui::ComboBox::from_label("")
-                .selected_text(&available_models.current_model)
-                .show_ui(ui, |ui| {
-                    for model in &available_models.models.clone() {
-                        ui.selectable_value(&mut available_models.current_model, model.clone(), model);
-                    }
-                });
-
             // Show Stop button if any streams are active; stop all streams when clicked
             if !channel.active_streams.is_empty() && ui.button("⏹ Stop All").clicked() {
                 // Abort all active streams
@@ -3594,10 +3585,9 @@ fn canvas_mindmap_ui(
 
             // Show auto-add indicator when offline with no AI participants
             if local_ai_models.is_empty() && !is_online {
-                let auto_model = &available_models.current_model;
                 ui.add(
                     egui::Label::new(
-                        egui::RichText::new(format!("🤖 {} (auto)", auto_model))
+                        egui::RichText::new(format!("🤖 {} (auto)", &config.model))
                             .small()
                             .italics()
                             .color(egui::Color32::GRAY)
@@ -4342,11 +4332,11 @@ fn canvas_mindmap_ui(
                     Vec::new()
                 };
 
-                // If no AI participants in branch, use the currently selected model
+                // If no AI participants in branch, use the configured default model
                 // BUT only if we're NOT connected to an online chat (don't auto-add AI when chatting with humans)
                 let is_online = network_channel.is_some();
                 let ai_models = if ai_models.is_empty() && !is_online {
-                    vec![available_models.current_model.clone()]
+                    vec![config.model.clone()]
                 } else {
                     ai_models
                 };
@@ -5379,14 +5369,12 @@ fn startup(mut commands: Commands, _marker: NonSendMarker) {
         }
     }
 
-    // Set current model
+    // Check if configured model is available
     let config_model_available = all_models.iter().any(|m| m == &config.model);
     if config_model_available {
-        available_models.current_model = config.model.clone();
         println!("✅ Configured model '{}' is available", config.model);
     } else if !all_models.is_empty() {
-        available_models.current_model = all_models[0].clone();
-        println!("⚠️ Configured model '{}' not found, using first available: '{}'", config.model, all_models[0]);
+        println!("⚠️ Configured model '{}' not found, first available: '{}'", config.model, all_models[0]);
     }
 
     available_models.models = all_models;
@@ -6267,6 +6255,40 @@ fn apply_ai_replies(
     }
 }
 
+/// System to take screenshots on F12 key press
+fn screenshot_on_key(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut commands: Commands,
+    chat: Res<ChatState>,
+    config: Res<Config>,
+) {
+    if keys.just_pressed(KeyCode::F12) {
+        // Get conversation folder path
+        let Some(conversation_id) = &chat.tree.conversation_id else {
+            println!("⚠️ No conversation active, cannot save screenshot");
+            return;
+        };
+
+        let screenshots_folder = PathBuf::from(&config.conversations_folder)
+            .join(conversation_id)
+            .join("screenshots");
+
+        // Ensure screenshots directory exists
+        let _ = fs::create_dir_all(&screenshots_folder);
+
+        // Generate filename with timestamp
+        let timestamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
+        let filename = format!("screenshot_{}.png", timestamp);
+        let path = screenshots_folder.join(&filename);
+
+        // Spawn screenshot request with observer to save to disk
+        println!("📸 Taking screenshot...");
+        commands
+            .spawn(Screenshot::primary_window())
+            .observe(save_to_disk(path));
+    }
+}
+
 fn save_conversation_on_exit(
     mut exit_events: MessageReader<AppExit>,
     chat: Res<ChatState>,
@@ -6357,7 +6379,7 @@ fn main() {
         )
         .add_plugins(EguiPlugin::default())
         .add_systems(Startup, startup)
-        .add_systems(Update, (check_ctrl_c, handle_network_connections, process_network_messages, apply_ai_replies))
+        .add_systems(Update, (check_ctrl_c, handle_network_connections, process_network_messages, apply_ai_replies, screenshot_on_key))
         .add_systems(Last, save_conversation_on_exit)
         .add_systems(EguiPrimaryContextPass, (
             canvas_mindmap_ui,
