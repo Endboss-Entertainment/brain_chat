@@ -22,10 +22,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::runtime::Runtime;
 
-// TODO NOW brief in toolbar and on bubbles, bubbles also need persona button
-// TODO NOW brief not sent when entered in input bubble directly? No need for brief button in input bubble (change hint text to briefing)
-// TODO Let the AIs talk without intervening. Locally and remote AIs. Stop buttons can be used as usual to stop endless conversation.
+// TODO Let the AIs talk without intervening. Locally and remote AIs. Stop buttons can be used as usual to stop endless conversation. This should be a
 // TODO Readme: Vibe coded, for mindmapping, idea generation and validation, roleplaying, language training, etc. UI is very basic (clunky and ugly), improvements welcome.
+// TODO Ctrl+C handler should save and disconnect before exiting
 // TODO Server: List available rooms to select when connecting
 // TODO Server: Room secrets
 
@@ -1369,6 +1368,8 @@ struct ChatState {
     pending_ai_add: Option<String>,
     /// Currently editing brief (one-off instruction)
     editing_brief: bool,
+    /// Which participant we're editing the brief for
+    editing_brief_for: Option<ParticipantId>,
     /// Temp buffer for brief text while editing
     brief_edit_buffer: String,
     /// Pending briefs to send with next message (keyed by AI participant ID)
@@ -1485,6 +1486,7 @@ impl Default for ChatState {
             persona_edit_buffer: String::new(),
             pending_ai_add: None,
             editing_brief: false,
+            editing_brief_for: None,
             brief_edit_buffer: String::new(),
             pending_briefs: std::collections::HashMap::new(),
             show_connect_dialog: false,
@@ -2262,7 +2264,10 @@ fn language_to_extension(lang: &str) -> &'static str {
         "typescript" | "ts" => "ts",
         "java" => "java",
         "c" => "c",
-        "cpp" | "c++" | "cxx" => "cpp",
+        "cpp" | "c++" | "cxx" | "cc" => "cpp",
+        "h" | "header" => "h",
+        "hpp" => "hpp",
+        "csharp" | "cs" | "c#" => "cs",
         "go" | "golang" => "go",
         "ruby" | "rb" => "rb",
         "shell" | "bash" | "sh" | "zsh" => "sh",
@@ -2489,7 +2494,8 @@ fn draw_node(
     node_to_stop: &mut Option<usize>,
     node_to_branch: &mut Option<usize>,
     node_shift_clicked: &mut Option<usize>,
-    author_label_clicked: &mut Option<String>, // Returns model name when AI author label clicked
+    author_label_clicked: &mut Option<String>, // Returns model name when AI author label clicked (persona)
+    brief_button_clicked: &mut Option<String>, // Returns model name when AI brief button clicked
     local_username: &str, // Username for local user display
 ) {
     let Some(node) = tree.nodes.get(&node_id) else { return };
@@ -2559,44 +2565,19 @@ fn draw_node(
         node_rect.top() + 6.0 * canvas.zoom,
     );
 
-    // Calculate approximate label width for interaction area
+    // Calculate approximate label width for button positioning
     let font_size = 10.0 * canvas.zoom;
     let label_width = author_label.len() as f32 * font_size * 0.6;
-    let label_height = font_size * 1.2;
-    let label_rect = egui::Rect::from_min_size(
-        label_pos,
-        egui::Vec2::new(label_width, label_height),
-    );
 
-    // Make author label clickable for AI nodes
+    // Track AI button positions for later interaction (after main node interaction)
+    let button_size = font_size * 1.2;
+    let mut persona_rect: Option<egui::Rect> = None;
+    let mut brief_btn_rect: Option<egui::Rect> = None;
+    let mut indicator_rect: Option<egui::Rect> = None;
+
+    // Draw author label and button icons for AI nodes (interactions registered later)
     if is_ai_node {
-        let author_response = ui.interact(
-            label_rect,
-            ui.id().with("author_label").with(node_id),
-            egui::Sense::click(),
-        );
-
-        let label_color = if author_response.hovered() {
-            egui::Color32::from_rgb(130, 170, 220) // Highlight on hover
-        } else {
-            egui::Color32::from_gray(150)
-        };
-
-        painter.text(
-            label_pos,
-            egui::Align2::LEFT_TOP,
-            &author_label,
-            egui::FontId::proportional(font_size),
-            label_color,
-        );
-
-        if author_response.clicked() {
-            if let Author::Ai(model) = &node.message.author {
-                *author_label_clicked = Some(model.clone());
-            }
-        }
-        author_response.on_hover_text("Click to edit persona");
-    } else {
+        // Draw author label (just text)
         painter.text(
             label_pos,
             egui::Align2::LEFT_TOP,
@@ -2604,32 +2585,64 @@ fn draw_node(
             egui::FontId::proportional(font_size),
             egui::Color32::from_gray(150),
         );
-    }
 
-    // Draw brief indicator if this AI response had a brief
-    if node.brief.is_some() {
-        let brief_x = label_pos.x + label_width + 6.0 * canvas.zoom;
-        let brief_pos = egui::Pos2::new(brief_x, label_pos.y);
+        // Position for buttons after label
+        let mut button_x = label_pos.x + label_width + 4.0 * canvas.zoom;
+
+        // 📝 Persona button position
+        let persona_pos = egui::Pos2::new(button_x, label_pos.y);
+        persona_rect = Some(egui::Rect::from_min_size(
+            persona_pos,
+            egui::Vec2::new(button_size, button_size),
+        ));
         painter.text(
-            brief_pos,
+            persona_pos,
             egui::Align2::LEFT_TOP,
-            "📋",
+            "📝",
             egui::FontId::proportional(font_size * 0.9),
-            egui::Color32::from_gray(180),
+            egui::Color32::from_gray(160),
         );
-        // Add hover text for the brief indicator
-        let brief_rect = egui::Rect::from_min_size(
-            brief_pos,
-            egui::Vec2::new(font_size, font_size),
+        button_x += button_size + 2.0 * canvas.zoom;
+
+        // 💬 Brief button position
+        let brief_btn_pos = egui::Pos2::new(button_x, label_pos.y);
+        brief_btn_rect = Some(egui::Rect::from_min_size(
+            brief_btn_pos,
+            egui::Vec2::new(button_size, button_size),
+        ));
+        painter.text(
+            brief_btn_pos,
+            egui::Align2::LEFT_TOP,
+            "💬",
+            egui::FontId::proportional(font_size * 0.9),
+            egui::Color32::from_gray(160),
         );
-        let brief_response = ui.interact(
-            brief_rect,
-            ui.id().with("brief_indicator").with(node_id),
-            egui::Sense::hover(),
-        );
-        if let Some(brief_text) = &node.brief {
-            brief_response.on_hover_text(format!("Brief: {}", brief_text));
+        button_x += button_size + 2.0 * canvas.zoom;
+
+        // 📋 Brief indicator (if this node was created with a brief)
+        if node.brief.is_some() {
+            let indicator_pos = egui::Pos2::new(button_x, label_pos.y);
+            indicator_rect = Some(egui::Rect::from_min_size(
+                indicator_pos,
+                egui::Vec2::new(button_size, button_size),
+            ));
+            painter.text(
+                indicator_pos,
+                egui::Align2::LEFT_TOP,
+                "📋",
+                egui::FontId::proportional(font_size * 0.9),
+                egui::Color32::from_gray(180),
+            );
         }
+    } else {
+        // Non-AI nodes: just draw the label
+        painter.text(
+            label_pos,
+            egui::Align2::LEFT_TOP,
+            &author_label,
+            egui::FontId::proportional(font_size),
+            egui::Color32::from_gray(150),
+        );
     }
 
     // Draw text content
@@ -2675,7 +2688,9 @@ fn draw_node(
     let click_pos = ui.input(|i| i.pointer.interact_pos());
     let click_on_button = click_pos.map(|pos| {
         pos.distance(delete_button_pos) <= button_radius ||
-        pos.distance(branch_button_pos) <= button_radius
+        pos.distance(branch_button_pos) <= button_radius ||
+        persona_rect.map(|r| r.contains(pos)).unwrap_or(false) ||
+        brief_btn_rect.map(|r| r.contains(pos)).unwrap_or(false)
     }).unwrap_or(false);
 
     // Check for any click (primary or with modifiers), but not on buttons
@@ -2823,6 +2838,46 @@ fn draw_node(
             *node_to_stop = Some(node_id);
         }
     }
+
+    // AI node buttons - registered AFTER main node interaction so they take priority
+    if let Some(rect) = persona_rect {
+        let persona_response = ui.interact(
+            rect,
+            ui.id().with("persona_btn").with(node_id),
+            egui::Sense::click(),
+        );
+        if persona_response.clicked() {
+            if let Author::Ai(model) = &node.message.author {
+                *author_label_clicked = Some(model.clone());
+            }
+        }
+        persona_response.on_hover_text("Edit persona");
+    }
+
+    if let Some(rect) = brief_btn_rect {
+        let brief_response = ui.interact(
+            rect,
+            ui.id().with("brief_btn").with(node_id),
+            egui::Sense::click(),
+        );
+        if brief_response.clicked() {
+            if let Author::Ai(model) = &node.message.author {
+                *brief_button_clicked = Some(model.clone());
+            }
+        }
+        brief_response.on_hover_text("Add briefing for next response");
+    }
+
+    if let Some(rect) = indicator_rect {
+        let indicator_response = ui.interact(
+            rect,
+            ui.id().with("brief_indicator").with(node_id),
+            egui::Sense::hover(),
+        );
+        if let Some(brief_text) = &node.brief {
+            indicator_response.on_hover_text(format!("Brief: {}", brief_text));
+        }
+    }
 }
 
 /// Draw the input bubble at the pre-computed position (or override if dragged)
@@ -2836,13 +2891,10 @@ fn draw_input_bubble(
     available_models: &[String],
     selected_participant: &mut Option<String>,
     is_new_branch: bool,
-    // Persona/Brief editing state
+    // Persona editing state
     tree: &ConversationTree,
     editing_persona: &mut Option<ParticipantId>,
     persona_buffer: &mut String,
-    editing_brief: &mut bool,
-    brief_buffer: &mut String,
-    pending_briefs: &std::collections::HashMap<ParticipantId, String>,
 ) -> Option<egui::Vec2> {
     let painter = ui.painter();
 
@@ -2957,7 +3009,7 @@ fn draw_input_bubble(
                     }
                 });
 
-            // Show Persona and Brief buttons when an AI is selected
+            // Show Persona button when an AI is selected (briefing is typed directly in input)
             if is_ai_participant {
                 ui.horizontal(|ui| {
                     if ui.small_button("📝 Persona").clicked() {
@@ -2971,25 +3023,6 @@ fn draw_input_bubble(
                             *editing_persona = Some(participant_id);
                         }
                     }
-                    if ui.small_button("💬 Brief").clicked() {
-                        // Open brief editor
-                        *editing_brief = true;
-                        // Load existing pending brief if any
-                        if let Some(model) = selected_participant.as_ref() {
-                            let participant_id = Participant::ai_id(model);
-                            if let Some(existing_brief) = pending_briefs.get(&participant_id) {
-                                *brief_buffer = existing_brief.clone();
-                            }
-                        }
-                    }
-
-                    // Show indicator if there's a pending brief
-                    if let Some(model) = selected_participant.as_ref() {
-                        let participant_id = Participant::ai_id(model);
-                        if pending_briefs.contains_key(&participant_id) {
-                            ui.label(egui::RichText::new("(brief set)").weak().small());
-                        }
-                    }
                 });
             }
 
@@ -2997,7 +3030,7 @@ fn draw_input_bubble(
 
             // Text input with context-aware hint
             let hint_text = if is_ai_participant {
-                "Empty=continue, or hidden instruction..."
+                "Empty=continue, or type a briefing..."
             } else {
                 "Type... (Cmd+Enter to send)"
             };
@@ -3159,19 +3192,23 @@ fn canvas_mindmap_ui(
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         for (node_id, filename) in &all_artifacts {
                             ui.horizontal(|ui| {
-                                // File type indicator based on extension (using ASCII for compatibility)
-                                let icon = if filename.ends_with(".rs") { "[rs]" }
-                                    else if filename.ends_with(".py") { "[py]" }
-                                    else if filename.ends_with(".js") { "[js]" }
-                                    else if filename.ends_with(".ts") { "[ts]" }
-                                    else if filename.ends_with(".html") { "[html]" }
-                                    else if filename.ends_with(".css") { "[css]" }
-                                    else if filename.ends_with(".json") { "[json]" }
-                                    else if filename.ends_with(".yaml") || filename.ends_with(".yml") { "[yaml]" }
-                                    else if filename.ends_with(".toml") { "[toml]" }
-                                    else if filename.ends_with(".sh") { "[sh]" }
-                                    else if filename.ends_with(".md") { "[md]" }
-                                    else { "[file]" };
+                                // File type indicator based on extension
+                                let icon = if filename.ends_with(".rs") { "📄 rs" }
+                                    else if filename.ends_with(".py") { "📄 py" }
+                                    else if filename.ends_with(".js") { "📄 js" }
+                                    else if filename.ends_with(".ts") { "📄 ts" }
+                                    else if filename.ends_with(".c") { "📄 c" }
+                                    else if filename.ends_with(".cpp") || filename.ends_with(".cc") || filename.ends_with(".cxx") { "📄 cpp" }
+                                    else if filename.ends_with(".h") || filename.ends_with(".hpp") { "📄 h" }
+                                    else if filename.ends_with(".cs") { "📄 cs" }
+                                    else if filename.ends_with(".html") { "📄 html" }
+                                    else if filename.ends_with(".css") { "📄 css" }
+                                    else if filename.ends_with(".json") { "📄 json" }
+                                    else if filename.ends_with(".yaml") || filename.ends_with(".yml") { "📄 yaml" }
+                                    else if filename.ends_with(".toml") { "📄 toml" }
+                                    else if filename.ends_with(".sh") { "📄 sh" }
+                                    else if filename.ends_with(".md") { "📄 md" }
+                                    else { "📄" };
 
                                 ui.label(icon);
 
@@ -3197,7 +3234,7 @@ fn canvas_mindmap_ui(
                     ui.separator();
                     ui.horizontal(|ui| {
                         ui.heading(&filename);
-                        if ui.button("x").clicked() {
+                        if ui.button("✕").clicked() {
                             close_viewer = true;
                         }
                     });
@@ -3232,7 +3269,7 @@ fn canvas_mindmap_ui(
                 });
 
             // Show Stop button if any streams are active; stop all streams when clicked
-            if !channel.active_streams.is_empty() && ui.button("Stop All").clicked() {
+            if !channel.active_streams.is_empty() && ui.button("⏹ Stop All").clicked() {
                 // Abort all active streams
                 for (ai_node_id, stream) in channel.active_streams.drain() {
                     stream.task_handle.abort();
@@ -3240,7 +3277,7 @@ fn canvas_mindmap_ui(
                 }
             }
 
-            if ui.button("Save").clicked() {
+            if ui.button("💾 Save").clicked() {
                 match save_conversation(&chat.tree, &config.conversations_folder) {
                     Ok((json_path, md_path)) => {
                         println!("Saved to:\n  JSON: {:?}\n  Markdown: {:?}", json_path, md_path);
@@ -3253,13 +3290,13 @@ fn canvas_mindmap_ui(
 
             ui.label(format!("Zoom: {:.0}%", canvas.zoom * 100.0));
 
-            if ui.button("Reset View").clicked() {
+            if ui.button("🔄 Reset").clicked() {
                 canvas.zoom = 1.0;
                 canvas.needs_initial_center = true; // Will center after canvas_rect is computed
             }
 
             // Artifacts panel toggle
-            let button_text = if canvas.artifacts_panel_open { "Hide Artifacts" } else { "Artifacts" };
+            let button_text = if canvas.artifacts_panel_open { "📁 Hide" } else { "📁 Artifacts" };
             if ui.button(button_text).clicked() {
                 canvas.artifacts_panel_open = !canvas.artifacts_panel_open;
                 if !canvas.artifacts_panel_open {
@@ -3274,11 +3311,11 @@ fn canvas_mindmap_ui(
                 // Show connected status
                 ui.colored_label(egui::Color32::from_rgb(100, 200, 100), format!("🟢 {}", server));
                 // Disconnect button
-                if ui.button("Disconnect").clicked() {
+                if ui.button("🔌 Disconnect").clicked() {
                     chat.pending_disconnect = true;
                 }
             } else {
-                if ui.button("Connect").clicked() {
+                if ui.button("🔗 Connect").clicked() {
                     // Prefill name buffer with config username
                     if chat.connect_name_buffer.is_empty() {
                         chat.connect_name_buffer = config.username.clone();
@@ -3316,8 +3353,8 @@ fn canvas_mindmap_ui(
                 }
             }
 
-            // Add "+" button to create new branch from current node
-            if ui.button("+").on_hover_text("Fork new branch from current node").clicked() {
+            // Add fork button to create new branch from current node
+            if ui.button("🔀").on_hover_text("Fork new branch from current node").clicked() {
                 if let Some(current_node) = chat.tree.ai_response_target.or(chat.tree.view_path.last().copied()) {
                     let new_branch_id = chat.tree.fork_branch(current_node, None);
                     chat.tree.set_active_branch(new_branch_id);
@@ -3375,6 +3412,8 @@ fn canvas_mindmap_ui(
             for (pid, display_name, current_persona, color) in &local_ai_models {
                 let chip_color = egui::Color32::from_rgb(color[0], color[1], color[2]);
                 let pid_clone = pid.clone();
+                let pid_clone2 = pid.clone();
+                let pid_clone3 = pid.clone();
                 let current_persona_clone = current_persona.clone();
 
                 egui::Frame::new()
@@ -3383,30 +3422,46 @@ fn canvas_mindmap_ui(
                     .corner_radius(4.0)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            // Make the label clickable for persona editing
-                            let label_response = ui.add(
+                            // Model name label
+                            ui.add(
                                 egui::Label::new(
                                     egui::RichText::new(display_name)
                                         .small()
                                         .color(egui::Color32::WHITE)
                                 )
                                 .wrap_mode(egui::TextWrapMode::Extend)
-                                .sense(egui::Sense::click())
                             );
 
-                            // Click on label opens persona editor
-                            if label_response.clicked() {
+                            // Persona button
+                            if ui.small_button("📝")
+                                .on_hover_text("Edit persona")
+                                .clicked()
+                            {
                                 chat.persona_edit_buffer = current_persona_clone.clone();
                                 chat.editing_persona = Some(pid_clone.clone());
                             }
-                            label_response.on_hover_text("Click to edit persona");
+
+                            // Brief button
+                            if ui.small_button("💬")
+                                .on_hover_text("Add briefing for next response")
+                                .clicked()
+                            {
+                                // Load existing brief into buffer if any
+                                if let Some(existing_brief) = chat.pending_briefs.get(&pid_clone2) {
+                                    chat.brief_edit_buffer = existing_brief.clone();
+                                } else {
+                                    chat.brief_edit_buffer.clear();
+                                }
+                                chat.editing_brief = true;
+                                chat.editing_brief_for = Some(pid_clone2.clone());
+                            }
 
                             // Remove button
                             if ui.small_button("×")
                                 .on_hover_text("Remove from branch")
                                 .clicked()
                             {
-                                participant_to_remove = Some(pid_clone.clone());
+                                participant_to_remove = Some(pid_clone3.clone());
                             }
                         });
                     });
@@ -3683,6 +3738,7 @@ fn canvas_mindmap_ui(
         let mut node_to_branch: Option<usize> = None;
         let mut node_shift_clicked: Option<usize> = None;
         let mut author_label_clicked: Option<String> = None;
+        let mut brief_button_clicked: Option<String> = None;
         for (node_id, world_pos) in &positions {
             let is_selected = chat.tree.ai_response_target == Some(*node_id);
             let is_streaming = channel.active_streams.contains_key(node_id);
@@ -3701,6 +3757,7 @@ fn canvas_mindmap_ui(
                 &mut node_to_branch,
                 &mut node_shift_clicked,
                 &mut author_label_clicked,
+                &mut brief_button_clicked,
                 // Use connected display name if online, otherwise config username
                 if network_state.connected_to.is_some() { &network_state.local_display_name } else { &config.username },
             );
@@ -3714,6 +3771,19 @@ fn canvas_mindmap_ui(
                 chat.persona_edit_buffer = participant.get_persona().unwrap_or("").to_string();
             }
             chat.editing_persona = Some(participant_id);
+        }
+
+        // Handle brief button click - open brief editor for AI participant
+        if let Some(model) = brief_button_clicked {
+            let participant_id = Participant::ai_id(&model);
+            // Load existing pending brief if any
+            if let Some(existing_brief) = chat.pending_briefs.get(&participant_id) {
+                chat.brief_edit_buffer = existing_brief.clone();
+            } else {
+                chat.brief_edit_buffer.clear();
+            }
+            chat.editing_brief = true;
+            chat.editing_brief_for = Some(participant_id);
         }
 
         // Handle stop request for a specific streaming node
@@ -3793,9 +3863,6 @@ fn canvas_mindmap_ui(
                 pending_references,
                 editing_persona,
                 persona_edit_buffer,
-                editing_brief,
-                brief_edit_buffer,
-                pending_briefs,
                 tree,
                 ..
             } = &mut *chat;
@@ -3811,9 +3878,6 @@ fn canvas_mindmap_ui(
                 tree,
                 editing_persona,
                 persona_edit_buffer,
-                editing_brief,
-                brief_edit_buffer,
-                pending_briefs,
             );
 
             // Draw pending references indicator
@@ -4020,12 +4084,8 @@ fn canvas_mindmap_ui(
                     canvas.center_on(ai_pos, bottom_center);
                 }
 
-                // Build history for the AI - include hidden instruction if provided
-                let mut history = chat.tree.get_path_to(parent_node);
-                if !user_msg.is_empty() {
-                    // Add hidden instruction as a system message (won't be in the tree)
-                    history.push(ChatMessage::new_system(format!("Hidden instruction from user: {}", user_msg)));
-                }
+                // Build history for the AI
+                let history = chat.tree.get_path_to(parent_node);
 
                 // Spawn async task
                 let rt = Res::<'_, TokioRuntime>::clone(&runtime);
@@ -4049,10 +4109,14 @@ fn canvas_mindmap_ui(
                 let persona: Option<String> = chat.tree.get_participant(&ai_participant_id)
                     .and_then(|p| p.get_persona().map(|s| s.to_string()));
 
-                // Get and consume pending brief for this AI
-                let brief: Option<String> = chat.pending_briefs.remove(&ai_participant_id);
+                // Use input text as briefing (one-off instruction for this response)
+                let brief: Option<String> = if user_msg.is_empty() {
+                    None
+                } else {
+                    Some(user_msg.clone())
+                };
 
-                // Store brief in the AI node if there was one
+                // Store brief in the AI node
                 if brief.is_some() {
                     if let Some(ai_node) = chat.tree.nodes.get_mut(&ai_node_id) {
                         ai_node.brief = brief.clone();
@@ -4331,7 +4395,7 @@ fn render_connect_dialog(ctx: &egui::Context, chat: &mut ChatState) {
                 ui.horizontal(|ui| {
                     let is_connecting = chat.pending_connect.is_some();
                     ui.add_enabled_ui(!is_connecting, |ui| {
-                        if ui.button("Connect").clicked() {
+                        if ui.button("🔗 Connect").clicked() {
                             let addr = chat.connect_addr_buffer.clone();
                             let display_name = chat.connect_name_buffer.clone();
                             let user_id = uuid::Uuid::new_v4().to_string();
@@ -4340,7 +4404,7 @@ fn render_connect_dialog(ctx: &egui::Context, chat: &mut ChatState) {
                             chat.connect_status = Some("Connecting...".to_string());
                         }
                     });
-                    if ui.button("Cancel").clicked() {
+                    if ui.button("✕ Cancel").clicked() {
                         chat.show_connect_dialog = false;
                         chat.connect_status = None;
                         chat.pending_connect = None;
@@ -4393,7 +4457,7 @@ fn render_editor_popup(ctx: &egui::Context, chat: &mut ChatState) {
 
                 // Buttons
                 ui.horizontal(|ui| {
-                    if ui.button("Save").clicked() {
+                    if ui.button("💾 Save").clicked() {
                         // Handle save based on what we're editing
                         if let Some(participant_id) = chat.editing_persona.take() {
                             // Update existing participant's persona
@@ -4426,11 +4490,13 @@ fn render_editor_popup(ctx: &egui::Context, chat: &mut ChatState) {
                             }
                             chat.persona_edit_buffer.clear();
                         } else if chat.editing_brief {
-                            // Save brief for the currently selected AI participant
-                            if let Some(model) = &chat.input_participant {
-                                let participant_id = Participant::ai_id(model);
+                            // Save brief for the specified AI participant
+                            if let Some(participant_id) = chat.editing_brief_for.take() {
                                 if !chat.brief_edit_buffer.trim().is_empty() {
                                     chat.pending_briefs.insert(participant_id, chat.brief_edit_buffer.clone());
+                                } else {
+                                    // Empty brief = remove pending brief
+                                    chat.pending_briefs.remove(&participant_id);
                                 }
                             }
                             chat.brief_edit_buffer.clear();
@@ -4438,10 +4504,11 @@ fn render_editor_popup(ctx: &egui::Context, chat: &mut ChatState) {
                         }
                     }
 
-                    if ui.button("Cancel").clicked() {
+                    if ui.button("✕ Cancel").clicked() {
                         chat.editing_persona = None;
                         chat.pending_ai_add = None;
                         chat.editing_brief = false;
+                        chat.editing_brief_for = None;
                         chat.persona_edit_buffer.clear();
                         chat.brief_edit_buffer.clear();
                     }
@@ -4959,7 +5026,7 @@ fn render_message(ui: &mut egui::Ui, text: &str) {
 fn setup_egui_style(mut commands: Commands, mut egui_ctx: EguiContexts, config: Res<Config>) {
     let font_sans = FontData::from_static(include_bytes!(".././assets/fonts/GoogleSansFlex.ttf"));
     let font_mono = FontData::from_static(include_bytes!(".././assets/fonts/GoogleSansCode-Regular.ttf"));
-    let font_emoji = FontData::from_static(include_bytes!(".././assets/fonts/Lilex-Regular.ttf"));
+    let font_emoji = FontData::from_static(include_bytes!(".././assets/fonts/Symbola.ttf"));
 
     let mut fonts = FontDefinitions::default();
     fonts.font_data.clear();
