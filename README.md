@@ -8,6 +8,20 @@ A canvas-based AI chat application with a mindmap-style UI, branching conversati
 
 > **Disclaimer:** This project is 100% vibe coded - I take no responsibility for the architecture. The UI is very basic (clunky, ugly, and buggy in places) - improvements to both design and implementation are welcome!
 
+## Screenshots
+
+<p align="center">
+  <img src="assets/screenshots/screenshot_1.png" alt="Empty canvas" width="45%">
+  <img src="assets/screenshots/screenshot_2.png" alt="Conversation" width="45%">
+</p>
+<p align="center">
+  <img src="assets/screenshots/screenshot_3.png" alt="Branching conversation" width="45%">
+  <img src="assets/screenshots/screenshot_4.png" alt="Multi-user session" width="45%">
+</p>
+<p align="center">
+  <img src="assets/screenshots/screenshot_5.png" alt="Collaborative chat" width="45%">
+</p>
+
 ## Features
 
 - **Canvas Mindmap UI**: Pan, zoom, and drag conversation nodes on an infinite canvas
