@@ -2,6 +2,13 @@
 name = "brain_chat"
 version = "0.1.0"
 edition = "2024"
+description = "A canvas-based AI chat application with mindmap UI, branching conversations, and multi-AI support"
+license = "MIT"
+repository = "https://github.com/Endboss-Entertainment/brain_chat"
+authors = ["ceinicke"]
+keywords = ["ai", "chat", "mindmap", "ollama", "claude"]
+categories = ["gui", "visualization"]
+readme = "README.md"
 
 [dependencies]
 bevy = { version = "0.17", features = [ "bevy_winit" ] }

@@ -1,0 +1,21 @@
+# Brain Chat Configuration
+# Copy this file to config.toml and customize as needed
+
+# Default AI model to use (must be available in Ollama or Claude)
+model = "llama3.2:latest"
+
+# Claude API (optional - set to enable Claude models)
+# Get your API key from: https://console.anthropic.com/
+# claude_api_key = "sk-ant-..."
+
+# Your display name for multi-user sessions (defaults to system username)
+# username = "your_name"
+
+# Conversations folder - each conversation is stored in its own subfolder
+# Structure: conversations/{conversation_id}/conversation.json, conversation.md, artifacts/
+conversations_folder = "./conversations"
+auto_save_on_exit = true
+
+# User Interface
+app_icon = "./assets/app_icon.png"
+font_size = 18.0

@@ -24,12 +24,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::runtime::Runtime;
 
-// TODO Readme: 100% vibe coded -> I have to deny responsibility for architecture etc. Intended for mindmapping, idea generation and validation, roleplaying, language training, etc. UI is very basic (clunky and ugly, in places even buggy) -> improvements welcome (design and implementation).
-// TODO Server: List available rooms to select when connecting
+// TODO Server: "Create room" UI
 // TODO Server: Room secrets
+// TODO Server: List available rooms to select when connecting
 
 // TODO Artifacts panel needs close button. Line length should not limit minimum width.
-// TODO Scrolling within bubbles: Nodes with long text should only grow to a maximum size (80 lines, for example), then it should scroll the text when the user uses the mouse wheel or arrow keys while hovering over the selected(!) bubble. If the user selects a bubble and presses Enter, the bubble should change to text mode and allow selection and scrolling.
+// TODO Scrolling within bubbles: Nodes with long text should only grow to a maximum size (80 lines, for example), then it should scroll the text when the user uses the mouse wheel or arrow keys while hovering over the selected(!) bubble. If the user selects a bubble and presses Enter, the bubble should change to text mode and allow selection and scrolling. There should still be a way to expand to full size (like select -> 80 lines, double click or shift+click -> expand to full height.
 // TODO Zoom should respect drawing area (no overlap with menu bar and artifacts area. Especially the input node is not behaving correctly, not only when it comes to respecting the drawing area.
 // TODO Delete branches
 // TODO Delete should only delete the selected node, the children should be connected to the deleted node's parent. To delete the whole "branch", Command+Click the delete button.

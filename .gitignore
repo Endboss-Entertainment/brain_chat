@@ -28,8 +28,5 @@ target/
 config.toml
 /conversations/
 
-# Build artifacts
-/brain_chat
-
 # Claude Code
 .claude/
