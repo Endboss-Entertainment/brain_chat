@@ -1,4 +1,4 @@
-use std::{fs, sync::Arc, path::PathBuf, collections::HashSet};
+use std::{fs, sync::Arc, sync::atomic::{AtomicBool, Ordering}, path::PathBuf, collections::HashSet};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex as TokioMutex;
@@ -22,9 +22,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::runtime::Runtime;
 
-// TODO Let the AIs talk without intervening. Locally and remote AIs. Stop buttons can be used as usual to stop endless conversation. This should be a
-// TODO Readme: Vibe coded, for mindmapping, idea generation and validation, roleplaying, language training, etc. UI is very basic (clunky and ugly), improvements welcome.
-// TODO Ctrl+C handler should save and disconnect before exiting
+/// Global flag set by Ctrl+C handler
+static CTRL_C_PRESSED: AtomicBool = AtomicBool::new(false);
+
+// TODO Let the AIs talk without intervening. The UI should be similar to the persona UI: Checkboxes "respond automatically" in toolbar and on AI bubbles, and when creating the model to switch auto-response mode on/off. Stop buttons can be used as usual to stop single responses.
+// TODO Readme: 100% vibe coded -> I have to decline responsibility for architecture etc. Intended for mindmapping, idea generation and validation, roleplaying, language training, etc. UI is very basic (clunky and ugly, in places even buggy) -> improvements welcome (design and implementation).
 // TODO Server: List available rooms to select when connecting
 // TODO Server: Room secrets
 
@@ -5984,12 +5986,37 @@ fn save_conversation_on_exit(
     mut exit_events: MessageReader<AppExit>,
     chat: Res<ChatState>,
     config: Res<Config>,
+    network_state: Res<NetworkState>,
+    network_channel: Option<Res<NetworkChannel>>,
 ) {
-    if !config.auto_save_on_exit {
+    if exit_events.read().next().is_none() {
         return;
     }
 
-    if exit_events.read().next().is_some() {
+    // Send Leaving message if connected
+    if network_state.connected_to.is_some() {
+        if let Some(ref channel) = network_channel {
+            let ai_models: Vec<String> = chat.tree.participants.values()
+                .filter_map(|p| {
+                    if let ParticipantKind::AI { model, .. } = &p.kind {
+                        Some(model.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+
+            let _ = channel.outgoing_tx.send(NetworkMessage::Leaving {
+                user_id: network_state.local_user_id.clone(),
+                display_name: network_state.local_display_name.clone(),
+                ai_models,
+            });
+            println!("📤 Disconnected from server");
+        }
+    }
+
+    // Save conversation
+    if config.auto_save_on_exit {
         match save_conversation(&chat.tree, &config.conversations_folder) {
             Ok((json_path, md_path)) => {
                 println!("✅ Conversation saved to:");
@@ -6003,7 +6030,19 @@ fn save_conversation_on_exit(
     }
 }
 
+/// System that checks for Ctrl+C and triggers app exit
+fn check_ctrl_c(mut exit: MessageWriter<AppExit>) {
+    if CTRL_C_PRESSED.load(Ordering::Relaxed) {
+        exit.write(AppExit::Success);
+    }
+}
+
 fn main() {
+    // Set up Ctrl+C handler
+    ctrlc::set_handler(|| {
+        CTRL_C_PRESSED.store(true, Ordering::Relaxed);
+    }).expect("Error setting Ctrl+C handler");
+
     let args = Args::parse();
 
     // If --server is specified, run as a message routing server
@@ -6033,7 +6072,7 @@ fn main() {
         )
         .add_plugins(EguiPlugin::default())
         .add_systems(Startup, startup)
-        .add_systems(Update, (handle_network_connections, process_network_messages, apply_ai_replies))
+        .add_systems(Update, (check_ctrl_c, handle_network_connections, process_network_messages, apply_ai_replies))
         .add_systems(Last, save_conversation_on_exit)
         .add_systems(EguiPrimaryContextPass, (
             canvas_mindmap_ui,
