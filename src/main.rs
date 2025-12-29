@@ -1,4 +1,7 @@
 use std::{fs, sync::Arc, path::PathBuf, collections::HashSet};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Mutex as TokioMutex;
 use bevy::{
     app::{App, AppExit, Last, Startup, Update},
     ecs::system::NonSendMarker,
@@ -19,16 +22,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::runtime::Runtime;
 
-// TODO Allow human remote participants: We extend this program to a "normal" chat application where I can talk to humans and add a simple server. Then, instead of selecting an AI to respond I can connect a human to this branch. The opposite is also possible, where we can add an AI to a conversation branch and let it take over. => Human to human, Human to AI, AI to Human, AI to AI. The server only routes messages, the conversations are stored locally on the users' machines as we currently do. Claude API keys (and credits) are used locally, too-the user who adds the AI pays for it, only the messages are sent. Make sure that the server can be run locally so we can test using the localhost.
-// TODO Let the AIs talk without intervening.
+// TODO NOW brief in toolbar and on bubbles, bubbles also need persona button
+// TODO NOW brief not sent when entered in input bubble directly? No need for brief button in input bubble (change hint text to briefing)
+// TODO Let the AIs talk without intervening. Locally and remote AIs. Stop buttons can be used as usual to stop endless conversation.
+// TODO Readme: Vibe coded, for mindmapping, idea generation and validation, roleplaying, language training, etc. UI is very basic (clunky and ugly), improvements welcome.
+// TODO Server: List available rooms to select when connecting
+// TODO Server: Room secrets
 
-// TODO Artifacts panel needs close button
+// TODO Artifacts panel needs close button. Line length should not limit minimum width.
 // TODO Scrolling within bubbles: Nodes with long text should only grow to a maximum size (80 lines, for example), then it should scroll the text when the user uses the mouse wheel or arrow keys while hovering over the selected(!) bubble. If the user selects a bubble and presses Enter, the bubble should change to text mode and allow selection and scrolling.
 // TODO Zoom should respect drawing area (no overlap with menu bar and artifacts area. Especially the input node is not behaving correctly, not only when it comes to respecting the drawing area.
 // TODO Delete branches
-// TODO Delete button should have "X" (currently it is a "?")
+// TODO Buttons currently show a "?", for example delete should have "X"
 // TODO Delete should only delete the selected node, the children should be connected to the deleted node's parent. To delete the whole "branch", Command+Click the delete button.
-// TODO Refactor -> break up the huge functions into smaller functions that separate UI from behavior, remove unused functions etc., rename functions, fields, structures; should we use a different data structure for the tree, like a DAG?
+// TODO Refactor -> break up the huge functions into smaller functions that separate UI from behavior, remove duplications, remove unused functions etc., rename functions, fields, structures; should we use a different data structure for the tree, like a DAG?
 // TODO Cleanup: Add documentation. ...
 
 // TODO Start Ollama if it is not running yet
@@ -37,6 +44,7 @@ use tokio::runtime::Runtime;
 // TODO Add Mistral, ChatGPT, Gemini
 
 // TODO Use Bevy UI instead of egui
+// TODO Copy node text to clipboard button
 // TODO Show minimap of the whole conversation tree
 // TODO Show sidebar with hints for branches (like "breakpoints" for branches, bubble for system message etc.), Scrolling over sidebar shows branches' and nodes' content in "tooltip" window
 // TODO Animate branch selection change (fade/slide of small bubbles).
@@ -76,6 +84,10 @@ struct Args {
     /// Load the latest conversation from the transcripts folder
     #[arg(short = 'l', long = "latest")]
     load_latest: bool,
+
+    /// Run as a message routing server (e.g., --server 0.0.0.0:9999)
+    #[arg(long = "server", value_name = "ADDR")]
+    server_addr: Option<String>,
 }
 
 /// Available Ollama models
@@ -105,9 +117,16 @@ struct Config {
     font_size: f32,
     #[serde(default)]
     claude_api_key: Option<String>,
+    /// Username for chat (used in conversation history and when connecting to servers)
+    #[serde(default = "default_username")]
+    username: String,
     // Note: artifacts_folder is deprecated - artifacts are now stored in conversation subfolders
     #[serde(default, skip_serializing)]
     artifacts_folder: Option<PathBuf>,
+}
+
+fn default_username() -> String {
+    whoami::username()
 }
 
 impl Default for Config {
@@ -119,6 +138,7 @@ impl Default for Config {
             app_icon: "./app_icon.png".into(),
             font_size: 14.0,
             claude_api_key: None,
+            username: default_username(),
             artifacts_folder: None,
         }
     }
@@ -126,6 +146,356 @@ impl Default for Config {
 
 #[derive(Resource)]
 pub struct TokioRuntime(pub Runtime);
+
+// ============================================================================
+// Network Types (for remote human participants)
+// ============================================================================
+
+/// Globally unique node identifier for network sync
+#[derive(Debug, Clone, Serialize, Deserialize, Hash, Eq, PartialEq)]
+struct GlobalNodeId {
+    /// Who created this node (participant ID)
+    author: String,
+    /// UUID generated when node is created
+    uuid: String,
+}
+
+impl GlobalNodeId {
+    fn new(author: &str) -> Self {
+        Self {
+            author: author.to_string(),
+            uuid: uuid::Uuid::new_v4().to_string(),
+        }
+    }
+}
+
+/// Network protocol messages (JSON over TCP, newline-delimited)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum NetworkMessage {
+    /// Client announces itself when connecting
+    Join { user_id: String, display_name: String, ai_models: Vec<String> },
+    /// Server broadcasts when someone joins
+    UserJoined { user_id: String, display_name: String, ai_models: Vec<String> },
+    /// Server broadcasts when someone leaves
+    UserLeft { user_id: String, display_name: String, ai_models: Vec<String> },
+    /// Server sends list of current users to new client
+    UserList { users: Vec<(String, String)> }, // (user_id, display_name)
+    /// Client announces they added an AI participant
+    ParticipantAdded { user_id: String, display_name: String, ai_model: String },
+    /// Client announces all its participants (sent in response to UserJoined/UserList)
+    MyParticipants { user_id: String, display_name: String, ai_models: Vec<String> },
+    /// Client announces they are leaving (sent before disconnect)
+    Leaving { user_id: String, display_name: String, ai_models: Vec<String> },
+    /// Chat message from any participant
+    Chat {
+        /// Unique ID for this message (so we can reference it)
+        node_id: GlobalNodeId,
+        /// Who sent this message (user_id or "ai_model")
+        from_user: String,
+        /// Display name of the sender
+        display_name: String,
+        /// Message content
+        content: String,
+        /// Parent node (what this is replying to)
+        parent: Option<GlobalNodeId>,
+        /// Other nodes this references (for mind-mapping)
+        references: Vec<GlobalNodeId>,
+    },
+    /// Ping/pong for keepalive
+    Ping,
+    Pong,
+}
+
+// ============================================================================
+// Network Server Implementation
+// ============================================================================
+
+/// Client connection state for the server (minimal - just routing)
+struct ClientConn {
+    display_name: String,
+    tx: tokio::sync::mpsc::UnboundedSender<String>,
+}
+
+type ClientMap = Arc<TokioMutex<std::collections::HashMap<String, ClientConn>>>;
+
+/// Run the message routing server
+async fn run_server(addr: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let listener = TcpListener::bind(addr).await?;
+    println!("Server listening on {}", addr);
+
+    let clients: ClientMap = Arc::new(TokioMutex::new(std::collections::HashMap::new()));
+
+    loop {
+        let (socket, peer_addr) = listener.accept().await?;
+        println!("New connection from {}", peer_addr);
+        let clients = clients.clone();
+        tokio::spawn(handle_client(socket, clients));
+    }
+}
+
+/// Handle a single client connection
+async fn handle_client(socket: TcpStream, clients: ClientMap) {
+    let (reader, mut writer) = socket.into_split();
+    let mut lines = BufReader::new(reader).lines();
+
+    // Read the first line - should be a Join message
+    let first_line = match lines.next_line().await {
+        Ok(Some(line)) => line,
+        Ok(None) => {
+            eprintln!("Client disconnected before sending Join");
+            return;
+        }
+        Err(e) => {
+            eprintln!("Error reading from client: {}", e);
+            return;
+        }
+    };
+
+    let join_msg: NetworkMessage = match serde_json::from_str(&first_line) {
+        Ok(msg) => msg,
+        Err(e) => {
+            eprintln!("Invalid JSON from client: {}", e);
+            return;
+        }
+    };
+
+    let (user_id, display_name, ai_models) = match join_msg {
+        NetworkMessage::Join { user_id, display_name, ai_models } => (user_id, display_name, ai_models),
+        _ => {
+            eprintln!("First message must be Join, got: {:?}", join_msg);
+            return;
+        }
+    };
+
+    println!("User {} ({}) joined", display_name, user_id);
+
+    // Create channel for sending messages to this client
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+
+    // Send current user list to the new client (just who's connected)
+    {
+        let clients_guard = clients.lock().await;
+        let users: Vec<(String, String)> = clients_guard
+            .iter()
+            .map(|(id, conn)| (id.clone(), conn.display_name.clone()))
+            .collect();
+        let user_list = NetworkMessage::UserList { users };
+        let user_list_json = serde_json::to_string(&user_list).unwrap() + "\n";
+        if let Err(e) = writer.write_all(user_list_json.as_bytes()).await {
+            eprintln!("Failed to send user list: {}", e);
+            return;
+        }
+    }
+
+    // Broadcast UserJoined to all other clients
+    {
+        let clients_guard = clients.lock().await;
+        let joined_msg = NetworkMessage::UserJoined {
+            user_id: user_id.clone(),
+            display_name: display_name.clone(),
+            ai_models: ai_models.clone(),
+        };
+        let joined_json = serde_json::to_string(&joined_msg).unwrap() + "\n";
+        for (other_id, other_conn) in clients_guard.iter() {
+            if other_id != &user_id {
+                let _ = other_conn.tx.send(joined_json.clone());
+            }
+        }
+    }
+
+    // Add this client to the map
+    {
+        let mut clients_guard = clients.lock().await;
+        clients_guard.insert(
+            user_id.clone(),
+            ClientConn {
+                display_name: display_name.clone(),
+                tx,
+            },
+        );
+    }
+
+    // Spawn a task to write messages from rx to the socket
+    let write_task = {
+        tokio::spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                if writer.write_all(msg.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        })
+    };
+
+    // Track AI models sent in Leaving message (if client disconnects gracefully)
+    let mut leaving_ai_models: Option<Vec<String>> = None;
+
+    // Read messages from client and broadcast to others
+    loop {
+        let line = match lines.next_line().await {
+            Ok(Some(line)) => line,
+            Ok(None) => break, // Client disconnected
+            Err(_) => break,
+        };
+
+        let msg: NetworkMessage = match serde_json::from_str(&line) {
+            Ok(msg) => msg,
+            Err(_) => continue, // Skip invalid messages
+        };
+
+        // Handle Leaving - store AI models for the UserLeft broadcast
+        if let NetworkMessage::Leaving { ai_models, .. } = &msg {
+            leaving_ai_models = Some(ai_models.clone());
+            // Don't broadcast Leaving, we'll send UserLeft when connection closes
+            continue;
+        }
+
+        // Broadcast to all other clients (ParticipantAdded, Chat, etc.)
+        let broadcast_json = serde_json::to_string(&msg).unwrap() + "\n";
+        let clients_guard = clients.lock().await;
+        for (other_id, other_conn) in clients_guard.iter() {
+            if other_id != &user_id {
+                let _ = other_conn.tx.send(broadcast_json.clone());
+            }
+        }
+    }
+
+    // Client disconnected - clean up
+    println!("User {} ({}) disconnected", display_name, user_id);
+
+    // Use AI models from Leaving message, or empty if connection dropped unexpectedly
+    let current_ai_models = leaving_ai_models.unwrap_or_default();
+
+    // Remove from client map
+    {
+        let mut clients_guard = clients.lock().await;
+        clients_guard.remove(&user_id);
+    }
+
+    // Broadcast UserLeft to remaining clients
+    {
+        let clients_guard = clients.lock().await;
+        let left_msg = NetworkMessage::UserLeft {
+            user_id: user_id.clone(),
+            display_name: display_name.clone(),
+            ai_models: current_ai_models,
+        };
+        let left_json = serde_json::to_string(&left_msg).unwrap() + "\n";
+        for (_, other_conn) in clients_guard.iter() {
+            let _ = other_conn.tx.send(left_json.clone());
+        }
+    }
+
+    write_task.abort();
+}
+
+// ============================================================================
+// Network Client State
+// ============================================================================
+
+/// Network connection state for the client
+#[derive(Resource, Default)]
+struct NetworkState {
+    /// Connected server address
+    connected_to: Option<String>,
+    /// Our user_id on the network
+    local_user_id: String,
+    /// Our display name on the network
+    local_display_name: String,
+    /// Remote users currently connected (user_id -> display_name)
+    remote_users: std::collections::HashMap<String, String>,
+    /// AI models per remote user (user_id -> vec of model names)
+    remote_user_ai_models: std::collections::HashMap<String, Vec<String>>,
+    /// Currently online remote users (subset of all remote participants in conversation)
+    online_users: HashSet<String>,
+    /// Map global node IDs to local node IDs (for incoming messages)
+    global_to_local: std::collections::HashMap<GlobalNodeId, usize>,
+    /// Map local node IDs to global node IDs (for outgoing messages)
+    local_to_global: std::collections::HashMap<usize, GlobalNodeId>,
+}
+
+/// Channel for network messages
+#[derive(Resource)]
+struct NetworkChannel {
+    /// Incoming messages from server
+    incoming_rx: tokio::sync::mpsc::UnboundedReceiver<NetworkMessage>,
+    /// Outgoing messages to server
+    outgoing_tx: tokio::sync::mpsc::UnboundedSender<NetworkMessage>,
+}
+
+/// Result type for connection attempts
+type ConnectionResult = Result<
+    (tokio::sync::mpsc::UnboundedReceiver<NetworkMessage>, tokio::sync::mpsc::UnboundedSender<NetworkMessage>, String, String),
+    String
+>;
+
+/// Pending connection attempt
+#[derive(Resource)]
+struct PendingConnection {
+    /// Receiver for connection result
+    receiver: tokio::sync::oneshot::Receiver<ConnectionResult>,
+    /// Server address we're connecting to
+    server_addr: String,
+}
+
+/// Connect to a chat server and return channels for communication
+async fn connect_to_server(
+    addr: &str,
+    user_id: &str,
+    display_name: &str,
+    ai_models: Vec<String>,
+) -> Result<
+    (
+        tokio::sync::mpsc::UnboundedReceiver<NetworkMessage>,
+        tokio::sync::mpsc::UnboundedSender<NetworkMessage>,
+    ),
+    Box<dyn std::error::Error + Send + Sync>,
+> {
+    let socket = TcpStream::connect(addr).await?;
+    let (reader, mut writer) = socket.into_split();
+
+    // Send Join message
+    let join_msg = NetworkMessage::Join {
+        user_id: user_id.to_string(),
+        display_name: display_name.to_string(),
+        ai_models,
+    };
+    let join_json = serde_json::to_string(&join_msg)? + "\n";
+    writer.write_all(join_json.as_bytes()).await?;
+
+    // Create channels for incoming and outgoing messages
+    let (incoming_tx, incoming_rx) = tokio::sync::mpsc::unbounded_channel::<NetworkMessage>();
+    let (outgoing_tx, mut outgoing_rx) = tokio::sync::mpsc::unbounded_channel::<NetworkMessage>();
+
+    // Spawn read task: parse JSON lines from socket, send to incoming channel
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(reader).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Ok(msg) = serde_json::from_str::<NetworkMessage>(&line) {
+                if incoming_tx.send(msg).is_err() {
+                    break; // Channel closed
+                }
+            }
+        }
+    });
+
+    // Spawn write task: receive from outgoing channel, write to socket
+    tokio::spawn(async move {
+        while let Some(msg) = outgoing_rx.recv().await {
+            if let Ok(json) = serde_json::to_string(&msg) {
+                let line = json + "\n";
+                if writer.write_all(line.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    Ok((incoming_rx, outgoing_tx))
+}
+
+// ============================================================================
+// AI Streaming Types
+// ============================================================================
 
 /// A message tagged with its target AI node for routing in multi-stream scenarios
 struct StreamMessage {
@@ -175,6 +545,9 @@ struct ConversationNode {
     /// One-off brief that was given for this AI response (if any)
     #[serde(default)]
     brief: Option<String>,
+    /// Global ID for network sync (generated on creation)
+    #[serde(default)]
+    global_id: Option<GlobalNodeId>,
 }
 
 /// The conversation tree structure
@@ -393,6 +766,7 @@ impl ConversationTree {
             branch: self.active_branch,
             references: Vec::new(),
             brief: None,
+            global_id: None,
         };
 
         self.nodes.insert(new_id, node);
@@ -649,6 +1023,7 @@ impl ConversationTree {
             Author::User => self.get_participant(&Participant::LOCAL_USER_ID.to_string())
                 .map(|p| p.display_name.clone())
                 .unwrap_or_else(|| "You".to_string()),
+            Author::RemoteUser(name) => name.clone(),
             Author::Ai(model) => self.get_participant(&Participant::ai_id(model))
                 .map(|p| p.display_name.clone())
                 .unwrap_or_else(|| model.clone()),
@@ -749,8 +1124,9 @@ impl ChatMessage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "PascalCase")]
 enum Author {
-    Ai(String),  // The String is the model name
-    User,
+    Ai(String),          // The String is the model name
+    User,                // Local user
+    RemoteUser(String),  // Remote user (display name)
     System,
 }
 
@@ -781,7 +1157,7 @@ impl<'de> Deserialize<'de> for Author {
                     "Ai" => Ok(Author::Ai("unknown".to_string())),
                     "User" => Ok(Author::User),
                     "System" => Ok(Author::System),
-                    _ => Err(de::Error::unknown_variant(value, &["Ai", "User", "System"])),
+                    _ => Err(de::Error::unknown_variant(value, &["Ai", "User", "RemoteUser", "System"])),
                 }
             }
 
@@ -789,7 +1165,7 @@ impl<'de> Deserialize<'de> for Author {
             where
                 M: MapAccess<'de>,
             {
-                // New format: {"Ai": "model-name"} or {"User": null} etc.
+                // New format: {"Ai": "model-name"} or {"User": null} or {"RemoteUser": "name"} etc.
                 let key: String = map.next_key()?.ok_or_else(|| de::Error::custom("empty map"))?;
 
                 match key.as_str() {
@@ -801,11 +1177,15 @@ impl<'de> Deserialize<'de> for Author {
                         let _: Option<()> = map.next_value()?;
                         Ok(Author::User)
                     }
+                    "RemoteUser" => {
+                        let name: String = map.next_value()?;
+                        Ok(Author::RemoteUser(name))
+                    }
                     "System" => {
                         let _: Option<()> = map.next_value()?;
                         Ok(Author::System)
                     }
-                    _ => Err(de::Error::unknown_variant(&key, &["Ai", "User", "System"])),
+                    _ => Err(de::Error::unknown_variant(&key, &["Ai", "User", "RemoteUser", "System"])),
                 }
             }
         }
@@ -826,7 +1206,10 @@ enum ParticipantKind {
         #[serde(default)]
         persona: Option<String>,
     },
-    // Future: RemoteUser { user_id: String }
+    RemoteUser {
+        /// Server address this user is connected through
+        server: String,
+    },
 }
 
 /// A participant in the conversation (user, AI model, or remote user)
@@ -880,6 +1263,21 @@ impl Participant {
         if let ParticipantKind::AI { persona, .. } = &mut self.kind {
             *persona = new_persona;
         }
+    }
+
+    /// Create a remote user participant
+    fn remote_user(user_id: &str, display_name: &str, server: &str) -> Self {
+        Self {
+            id: format!("remote_{}", user_id),
+            display_name: display_name.to_string(),
+            kind: ParticipantKind::RemoteUser { server: server.to_string() },
+            color: [100, 180, 100], // Green for remote users
+        }
+    }
+
+    /// Generate a remote user ID from user_id
+    fn remote_user_id(user_id: &str) -> ParticipantId {
+        format!("remote_{}", user_id)
     }
 }
 
@@ -975,6 +1373,18 @@ struct ChatState {
     brief_edit_buffer: String,
     /// Pending briefs to send with next message (keyed by AI participant ID)
     pending_briefs: std::collections::HashMap<ParticipantId, String>,
+    /// Show connect dialog
+    show_connect_dialog: bool,
+    /// Server address input buffer for connect dialog
+    connect_addr_buffer: String,
+    /// Display name input buffer for connect dialog (prefilled from config)
+    connect_name_buffer: String,
+    /// Pending connection request (addr, display_name, user_id)
+    pending_connect: Option<(String, String, String)>,
+    /// Connection status message
+    connect_status: Option<String>,
+    /// Pending disconnect request (will send Leaving message and disconnect)
+    pending_disconnect: bool,
 }
 
 impl ChatState {
@@ -1077,6 +1487,12 @@ impl Default for ChatState {
             editing_brief: false,
             brief_edit_buffer: String::new(),
             pending_briefs: std::collections::HashMap::new(),
+            show_connect_dialog: false,
+            connect_addr_buffer: "127.0.0.1:9999".to_string(),
+            connect_name_buffer: String::new(), // Will be prefilled when dialog opens
+            pending_connect: None,
+            connect_status: None,
+            pending_disconnect: false,
         }
     }
 }
@@ -2038,13 +2454,21 @@ fn get_node_style(node: &ConversationNode, tree: &ConversationTree, is_selected:
                 ))
                 .unwrap_or_else(|| egui::Color32::from_rgb(55, 45, 30))
         }
+        Author::RemoteUser(_) => {
+            // Green-ish for remote users
+            egui::Color32::from_rgb(30, 50, 40)
+        }
         Author::System => egui::Color32::from_rgb(40, 40, 50),
     };
 
     let stroke = if is_selected {
         egui::Stroke::new(3.0, egui::Color32::from_rgb(100, 200, 100))
     } else {
-        egui::Stroke::new(1.0, egui::Color32::from_gray(60))
+        match &node.message.author {
+            // Local user gets a distinct warm border to be easily recognizable
+            Author::User => egui::Stroke::new(2.0, egui::Color32::from_rgb(180, 140, 80)),
+            _ => egui::Stroke::new(1.0, egui::Color32::from_gray(60)),
+        }
     };
 
     (bg_color, stroke)
@@ -2066,6 +2490,7 @@ fn draw_node(
     node_to_branch: &mut Option<usize>,
     node_shift_clicked: &mut Option<usize>,
     author_label_clicked: &mut Option<String>, // Returns model name when AI author label clicked
+    local_username: &str, // Username for local user display
 ) {
     let Some(node) = tree.nodes.get(&node_id) else { return };
     let painter = ui.painter();
@@ -2124,7 +2549,8 @@ fn draw_node(
 
     // Draw author label (clickable for AI nodes to edit persona)
     let (author_label, is_ai_node) = match &node.message.author {
-        Author::User => ("User".to_string(), false),
+        Author::User => (local_username.to_string(), false),
+        Author::RemoteUser(name) => (name.clone(), false),
         Author::Ai(model) => (model.clone(), true),
         Author::System => ("System".to_string(), false),
     };
@@ -2667,6 +3093,8 @@ fn canvas_mindmap_ui(
     keys: Res<ButtonInput<KeyCode>>,
     runtime: Res<TokioRuntime>,
     mut channel: ResMut<ReplyChannel>,
+    mut network_state: ResMut<NetworkState>,
+    network_channel: Option<ResMut<NetworkChannel>>,
 ) {
     let nav = read_nav_intent(&mut keyboard_events, &keys);
 
@@ -2838,6 +3266,26 @@ fn canvas_mindmap_ui(
                     canvas.viewing_artifact = None;
                 }
             }
+
+            ui.separator();
+
+            // Network connection status / connect button
+            if let Some(server) = &network_state.connected_to {
+                // Show connected status
+                ui.colored_label(egui::Color32::from_rgb(100, 200, 100), format!("🟢 {}", server));
+                // Disconnect button
+                if ui.button("Disconnect").clicked() {
+                    chat.pending_disconnect = true;
+                }
+            } else {
+                if ui.button("Connect").clicked() {
+                    // Prefill name buffer with config username
+                    if chat.connect_name_buffer.is_empty() {
+                        chat.connect_name_buffer = config.username.clone();
+                    }
+                    chat.show_connect_dialog = true;
+                }
+            }
         });
 
         // Branch tabs UI
@@ -2898,69 +3346,132 @@ fn canvas_mindmap_ui(
         // Participants UI for active branch
         let mut participant_to_remove: Option<ParticipantId> = None;
         let mut model_to_add: Option<String> = None;
+        let is_online = network_channel.is_some();
 
         ui.horizontal(|ui| {
             ui.label("Participants:");
 
+            // Collect local AI participants from branch
+            let mut local_ai_models: Vec<(ParticipantId, String, String, [u8; 3])> = Vec::new(); // (id, display_name, persona, color)
+
             if let Some(branch_id) = chat.tree.active_branch {
                 if let Some(branch) = chat.tree.get_branch(branch_id) {
-                    for participant_id in &branch.participants.clone() {
+                    for participant_id in &branch.participants {
                         if let Some(participant) = chat.tree.get_participant(participant_id) {
-                            // Skip local user (always present, can't be removed)
-                            if matches!(participant.kind, ParticipantKind::LocalUser) {
-                                continue;
+                            if let ParticipantKind::AI { .. } = &participant.kind {
+                                local_ai_models.push((
+                                    participant_id.clone(),
+                                    participant.display_name.clone(),
+                                    participant.get_persona().unwrap_or("").to_string(),
+                                    participant.color,
+                                ));
                             }
-
-                            // Extract data we need before borrowing mutably in closure
-                            let display_name = participant.display_name.clone();
-                            let current_persona = participant.get_persona().unwrap_or("").to_string();
-                            let chip_color = egui::Color32::from_rgb(
-                                participant.color[0],
-                                participant.color[1],
-                                participant.color[2],
-                            );
-                            let pid = participant_id.clone();
-
-                            let chip_response = egui::Frame::new()
-                                .fill(chip_color)
-                                .inner_margin(egui::vec2(4.0, 2.0))
-                                .corner_radius(4.0)
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        // Make the label itself clickable (for persona editing)
-                                        let label_response = ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(&display_name)
-                                                    .small()
-                                                    .color(egui::Color32::WHITE)
-                                            )
-                                            .wrap_mode(egui::TextWrapMode::Extend)
-                                            .sense(egui::Sense::click())
-                                        );
-
-                                        // Click on label opens persona editor
-                                        if label_response.clicked() {
-                                            // Load current persona into buffer
-                                            chat.persona_edit_buffer = current_persona.clone();
-                                            chat.editing_persona = Some(pid.clone());
-                                        }
-                                        label_response.on_hover_text("Click to edit persona");
-
-                                        if ui.small_button("×")
-                                            .on_hover_text("Remove from branch")
-                                            .clicked()
-                                        {
-                                            participant_to_remove = Some(pid.clone());
-                                        }
-                                    });
-                                })
-                                .response;
-                            chip_response.on_hover_text(&display_name);
-
-                            ui.add_space(4.0);
                         }
                     }
                 }
+            }
+
+            // Display local AI models as individual chips with full controls
+            for (pid, display_name, current_persona, color) in &local_ai_models {
+                let chip_color = egui::Color32::from_rgb(color[0], color[1], color[2]);
+                let pid_clone = pid.clone();
+                let current_persona_clone = current_persona.clone();
+
+                egui::Frame::new()
+                    .fill(chip_color)
+                    .inner_margin(egui::vec2(4.0, 2.0))
+                    .corner_radius(4.0)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            // Make the label clickable for persona editing
+                            let label_response = ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(display_name)
+                                        .small()
+                                        .color(egui::Color32::WHITE)
+                                )
+                                .wrap_mode(egui::TextWrapMode::Extend)
+                                .sense(egui::Sense::click())
+                            );
+
+                            // Click on label opens persona editor
+                            if label_response.clicked() {
+                                chat.persona_edit_buffer = current_persona_clone.clone();
+                                chat.editing_persona = Some(pid_clone.clone());
+                            }
+                            label_response.on_hover_text("Click to edit persona");
+
+                            // Remove button
+                            if ui.small_button("×")
+                                .on_hover_text("Remove from branch")
+                                .clicked()
+                            {
+                                participant_to_remove = Some(pid_clone.clone());
+                            }
+                        });
+                    });
+                ui.add_space(4.0);
+            }
+
+            // Show auto-add indicator when offline with no AI participants
+            if local_ai_models.is_empty() && !is_online {
+                let auto_model = &available_models.current_model;
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!("🤖 {} (auto)", auto_model))
+                            .small()
+                            .italics()
+                            .color(egui::Color32::GRAY)
+                    )
+                ).on_hover_text("This AI will respond automatically when you send a message");
+            }
+
+            // Display remote users with their AI models in a dropdown
+            for (user_id, display_name) in network_state.remote_users.clone() {
+                if !network_state.online_users.contains(&user_id) {
+                    continue; // Skip offline users
+                }
+
+                let ai_models = network_state.remote_user_ai_models
+                    .get(&user_id)
+                    .cloned()
+                    .unwrap_or_default();
+
+                let chip_color = egui::Color32::from_rgb(100, 180, 100); // Green for remote users
+
+                if ai_models.is_empty() {
+                    // No AI models - just show the user name
+                    egui::Frame::new()
+                        .fill(chip_color)
+                        .inner_margin(egui::vec2(4.0, 2.0))
+                        .corner_radius(4.0)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&display_name)
+                                        .small()
+                                        .color(egui::Color32::WHITE)
+                                )
+                                .wrap_mode(egui::TextWrapMode::Extend)
+                            );
+                        })
+                        .response
+                        .on_hover_text(format!("Remote user: {}", display_name));
+                } else {
+                    // Has AI models - show dropdown
+                    let label = format!("{} ({})", display_name, ai_models.len());
+                    egui::ComboBox::from_id_salt(format!("remote_user_{}", user_id))
+                        .selected_text(egui::RichText::new(label).small().color(chip_color))
+                        .show_ui(ui, |ui| {
+                            ui.set_min_width(150.0);
+                            ui.label(format!("{}'s AI models:", display_name));
+                            ui.separator();
+                            for model in &ai_models {
+                                ui.label(format!("🤖 {}", model));
+                            }
+                        });
+                }
+                ui.add_space(4.0);
             }
 
             // Add AI participant dropdown
@@ -3023,6 +3534,15 @@ fn canvas_mindmap_ui(
                         branch.participants.push(ai_id);
                     }
                 }
+            }
+
+            // Announce to network if connected
+            if let Some(ref net_channel) = network_channel {
+                let _ = net_channel.outgoing_tx.send(NetworkMessage::ParticipantAdded {
+                    user_id: network_state.local_user_id.clone(),
+                    display_name: network_state.local_display_name.clone(),
+                    ai_model: model,
+                });
             }
         }
 
@@ -3181,6 +3701,8 @@ fn canvas_mindmap_ui(
                 &mut node_to_branch,
                 &mut node_shift_clicked,
                 &mut author_label_clicked,
+                // Use connected display name if online, otherwise config username
+                if network_state.connected_to.is_some() { &network_state.local_display_name } else { &config.username },
             );
         }
 
@@ -3510,6 +4032,17 @@ fn canvas_mindmap_ui(
                 let reply_sender = channel.sender.clone();
                 let model = ai_model.clone();
                 let claude_api_key = config.claude_api_key.clone();
+                let local_username = config.username.clone();
+
+                // Build participants info for multi-participant context
+                let participants_info: Option<String> = if chat.tree.participants.len() > 1 {
+                    let names: Vec<String> = chat.tree.participants.values()
+                        .map(|p| format!("- {}", p.display_name))
+                        .collect();
+                    Some(names.join("\n"))
+                } else {
+                    None
+                };
 
                 // Look up persona from AI participant
                 let ai_participant_id = Participant::ai_id(&ai_model);
@@ -3529,12 +4062,12 @@ fn canvas_mindmap_ui(
                 let task = rt.0.spawn(async move {
                     let result = if is_claude_model(&model) {
                         if let Some(api_key) = claude_api_key {
-                            send_to_claude(&history, &model, &api_key, ai_node_id, &reply_sender, persona.as_deref(), brief.as_deref()).await
+                            send_to_claude(&history, &model, &api_key, ai_node_id, &reply_sender, persona.as_deref(), brief.as_deref(), &local_username, participants_info.as_deref()).await
                         } else {
                             Err("Claude API key not configured".into())
                         }
                     } else {
-                        send_to_ollama(&history, &model, ai_node_id, &reply_sender, persona.as_deref(), brief.as_deref()).await
+                        send_to_ollama(&history, &model, ai_node_id, &reply_sender, persona.as_deref(), brief.as_deref(), &local_username, participants_info.as_deref()).await
                     };
 
                     if let Err(e) = result {
@@ -3559,6 +4092,40 @@ fn canvas_mindmap_ui(
                 let refs = std::mem::take(&mut chat.pending_references);
                 let user_node_id = chat.tree.add_message_with_refs(parent_for_user, ChatMessage::new_user(user_msg.clone()), refs);
 
+                // Broadcast to network if connected
+                if let Some(ref net_channel) = network_channel {
+                    let global_id = GlobalNodeId::new("local_user");
+
+                    // Get parent's global ID if it exists
+                    let parent_global = parent_for_user.and_then(|pid| network_state.local_to_global.get(&pid).cloned());
+
+                    // Store the global ID mapping
+                    network_state.global_to_local.insert(global_id.clone(), user_node_id);
+                    network_state.local_to_global.insert(user_node_id, global_id.clone());
+
+                    // Update the node with its global ID
+                    if let Some(node) = chat.tree.nodes.get_mut(&user_node_id) {
+                        node.global_id = Some(global_id.clone());
+                    }
+
+                    // Get references as global IDs
+                    let ref_globals: Vec<GlobalNodeId> = chat.tree.nodes.get(&user_node_id)
+                        .map(|n| n.references.iter()
+                            .filter_map(|&r| network_state.local_to_global.get(&r).cloned())
+                            .collect())
+                        .unwrap_or_default();
+
+                    // Send the message
+                    let _ = net_channel.outgoing_tx.send(NetworkMessage::Chat {
+                        node_id: global_id,
+                        from_user: network_state.local_user_id.clone(),
+                        display_name: network_state.local_display_name.clone(),
+                        content: user_msg.clone(),
+                        parent: parent_global,
+                        references: ref_globals,
+                    });
+                }
+
                 // Get all AI participants from current branch
                 let ai_models: Vec<String> = if let Some(branch_id) = chat.tree.active_branch {
                     chat.tree.get_branch(branch_id)
@@ -3577,7 +4144,9 @@ fn canvas_mindmap_ui(
                 };
 
                 // If no AI participants in branch, use the currently selected model
-                let ai_models = if ai_models.is_empty() {
+                // BUT only if we're NOT connected to an online chat (don't auto-add AI when chatting with humans)
+                let is_online = network_channel.is_some();
+                let ai_models = if ai_models.is_empty() && !is_online {
                     vec![available_models.current_model.clone()]
                 } else {
                     ai_models
@@ -3597,6 +4166,7 @@ fn canvas_mindmap_ui(
                                 if let Some(ref_node) = chat.tree.nodes.get(&ref_id) {
                                     let author_name = match &ref_node.message.author {
                                         Author::User => "User",
+                                        Author::RemoteUser(name) => name.as_str(),
                                         Author::Ai(m) => m.as_str(),
                                         Author::System => "System",
                                     };
@@ -3616,6 +4186,17 @@ fn canvas_mindmap_ui(
 
                 let rt = Res::<'_, TokioRuntime>::clone(&runtime);
                 let claude_api_key = config.claude_api_key.clone();
+                let local_username = config.username.clone();
+
+                // Build participants info for multi-participant context
+                let participants_info: Option<String> = if chat.tree.participants.len() > 1 {
+                    let names: Vec<String> = chat.tree.participants.values()
+                        .map(|p| format!("- {}", p.display_name))
+                        .collect();
+                    Some(names.join("\n"))
+                } else {
+                    None
+                };
 
                 // Track first AI node for initial view positioning
                 let mut first_ai_node_id: Option<usize> = None;
@@ -3645,6 +4226,8 @@ fn canvas_mindmap_ui(
                     let model_clone = model.clone();
                     let history_clone = history.clone();
                     let api_key_clone = claude_api_key.clone();
+                    let username_clone = local_username.clone();
+                    let participants_clone = participants_info.clone();
 
                     // Look up persona from AI participant
                     let persona: Option<String> = chat.tree.get_participant(&ai_participant_id)
@@ -3663,12 +4246,12 @@ fn canvas_mindmap_ui(
                     let task = rt.0.spawn(async move {
                         let result = if is_claude_model(&model_clone) {
                             if let Some(api_key) = api_key_clone {
-                                send_to_claude(&history_clone, &model_clone, &api_key, ai_node_id, &reply_sender, persona.as_deref(), brief.as_deref()).await
+                                send_to_claude(&history_clone, &model_clone, &api_key, ai_node_id, &reply_sender, persona.as_deref(), brief.as_deref(), &username_clone, participants_clone.as_deref()).await
                             } else {
                                 Err("Claude API key not configured".into())
                             }
                         } else {
-                            send_to_ollama(&history_clone, &model_clone, ai_node_id, &reply_sender, persona.as_deref(), brief.as_deref()).await
+                            send_to_ollama(&history_clone, &model_clone, ai_node_id, &reply_sender, persona.as_deref(), brief.as_deref(), &username_clone, participants_clone.as_deref()).await
                         };
 
                         if let Err(e) = result {
@@ -3709,6 +4292,62 @@ fn canvas_mindmap_ui(
 
     // Persona/Brief Editor Popup
     render_editor_popup(ctx, &mut chat);
+
+    // Connect Dialog
+    render_connect_dialog(ctx, &mut chat);
+}
+
+/// Render the connect to server dialog
+fn render_connect_dialog(ctx: &egui::Context, chat: &mut ChatState) {
+    if !chat.show_connect_dialog {
+        return;
+    }
+
+    egui::Window::new("Connect to Server")
+        .collapsible(false)
+        .resizable(false)
+        .default_size([350.0, 150.0])
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Server address:");
+                    ui.text_edit_singleline(&mut chat.connect_addr_buffer);
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("Your name:");
+                    ui.text_edit_singleline(&mut chat.connect_name_buffer);
+                });
+
+                ui.add_space(8.0);
+
+                // Show connection status if any
+                if let Some(status) = &chat.connect_status {
+                    ui.colored_label(egui::Color32::YELLOW, status);
+                    ui.add_space(4.0);
+                }
+
+                ui.horizontal(|ui| {
+                    let is_connecting = chat.pending_connect.is_some();
+                    ui.add_enabled_ui(!is_connecting, |ui| {
+                        if ui.button("Connect").clicked() {
+                            let addr = chat.connect_addr_buffer.clone();
+                            let display_name = chat.connect_name_buffer.clone();
+                            let user_id = uuid::Uuid::new_v4().to_string();
+
+                            chat.pending_connect = Some((addr, display_name, user_id));
+                            chat.connect_status = Some("Connecting...".to_string());
+                        }
+                    });
+                    if ui.button("Cancel").clicked() {
+                        chat.show_connect_dialog = false;
+                        chat.connect_status = None;
+                        chat.pending_connect = None;
+                    }
+                });
+            });
+        });
 }
 
 /// Render the persona or brief editor popup if active
@@ -3954,6 +4593,7 @@ fn format_transcript_as_markdown(history: &[ChatMessage]) -> String {
     for message in history {
         let header = match &message.author {
             Author::User => "## User\n\n".to_string(),
+            Author::RemoteUser(name) => format!("## {} (Remote)\n\n", name),
             Author::Ai(model) => format!("## AI Assistant ({})\n\n", model),
             Author::System => "## System\n\n".to_string(),
         };
@@ -4030,10 +4670,20 @@ const SYSTEM_PROMPT_FORMATTING: &str = r#"When providing code or structured outp
 
 Be concise, accurate, and helpful."#;
 
-/// Build a complete system prompt from persona (persistent) and brief (one-off)
-fn build_system_prompt(persona: Option<&str>, brief: Option<&str>) -> String {
+/// Build a complete system prompt from persona (persistent), brief (one-off), and participants
+fn build_system_prompt(persona: Option<&str>, brief: Option<&str>, participants_info: Option<&str>) -> String {
     let persona_text = persona.unwrap_or(DEFAULT_AI_PERSONA);
     let mut prompt = format!("{}\n\n{}", persona_text, SYSTEM_PROMPT_FORMATTING);
+
+    // Add conversation context if there are multiple participants
+    if let Some(participants) = participants_info {
+        prompt.push_str("\n\n## Conversation Context\n\n");
+        prompt.push_str("This is a multi-participant conversation. ");
+        prompt.push_str("Each message in the history is prefixed with the sender's name in brackets, e.g. \"[Alice]: hello\". ");
+        prompt.push_str("You should respond directly without any name prefix.\n\n");
+        prompt.push_str("Participants:\n");
+        prompt.push_str(participants);
+    }
 
     if let Some(brief_text) = brief {
         prompt.push_str("\n\n## Special Instructions for This Response\n\n");
@@ -4050,10 +4700,12 @@ async fn send_to_ollama(
     reply_sender: &tokio::sync::mpsc::UnboundedSender<StreamMessage>,
     persona: Option<&str>,
     brief: Option<&str>,
+    local_username: &str,
+    participants_info: Option<&str>,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     let client = reqwest::Client::new();
-    let full_prompt = build_conversation_prompt(history);
-    let system_prompt = build_system_prompt(persona, brief);
+    let full_prompt = build_conversation_prompt(history, local_username);
+    let system_prompt = build_system_prompt(persona, brief, participants_info);
 
     let payload = serde_json::json!({
         "model": model,
@@ -4146,26 +4798,35 @@ async fn send_to_claude(
     reply_sender: &tokio::sync::mpsc::UnboundedSender<StreamMessage>,
     persona: Option<&str>,
     brief: Option<&str>,
+    local_username: &str,
+    participants_info: Option<&str>,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     let client = reqwest::Client::new();
-    let system_prompt = build_system_prompt(persona, brief);
+    let system_prompt = build_system_prompt(persona, brief, participants_info);
 
     // Build messages array for Claude API
     let mut messages: Vec<serde_json::Value> = Vec::new();
 
     // Add history messages (history already includes the current user message)
+    // Always prefix messages with participant names for consistency
     for msg in history {
         match &msg.author {
             Author::User => {
                 messages.push(serde_json::json!({
                     "role": "user",
-                    "content": msg.body
+                    "content": format!("[{}]: {}", local_username, msg.body)
                 }));
             }
-            Author::Ai(_) => {
+            Author::RemoteUser(name) => {
+                messages.push(serde_json::json!({
+                    "role": "user",
+                    "content": format!("[{}]: {}", name, msg.body)
+                }));
+            }
+            Author::Ai(ai_model) => {
                 messages.push(serde_json::json!({
                     "role": "assistant",
-                    "content": msg.body
+                    "content": format!("[{}]: {}", ai_model, msg.body)
                 }));
             }
             Author::System => {
@@ -4267,14 +4928,22 @@ async fn send_to_claude(
     Ok(full_answer)
 }
 
-fn build_conversation_prompt(history: &[ChatMessage]) -> String {
+fn build_conversation_prompt(history: &[ChatMessage], local_username: &str) -> String {
     let mut full_prompt = String::new();
 
     // History already includes the current user message
+    // Format messages with [Name]: prefix so AI knows who said what
     for msg in history {
-        match msg.author {
-            Author::User => full_prompt.push_str(&format!("User: {}\n", msg.body)),
-            Author::Ai(_) => full_prompt.push_str(&format!("Assistant: {}\n", msg.body)),
+        match &msg.author {
+            Author::User => {
+                full_prompt.push_str(&format!("[{}]: {}\n", local_username, msg.body));
+            }
+            Author::RemoteUser(name) => {
+                full_prompt.push_str(&format!("[{}]: {}\n", name, msg.body));
+            }
+            Author::Ai(model) => {
+                full_prompt.push_str(&format!("[{}]: {}\n", model, msg.body));
+            }
             Author::System => {} // Ignore system messages
         }
     }
@@ -4479,6 +5148,7 @@ fn startup(mut commands: Commands, _marker: NonSendMarker) {
     commands.insert_resource(config);
     commands.insert_resource(TokioRuntime(rt));
     commands.insert_resource(CanvasState::default());
+    commands.insert_resource(NetworkState::default());
     commands.spawn(Camera2d);
 }
 
@@ -4509,6 +5179,7 @@ fn render_tree_from_node(
     let (bg_color, align) = match node.message.author {
         Author::Ai(_) => (egui::Color32::from_rgb(35, 45, 55), egui::Align::LEFT),
         Author::User => (egui::Color32::from_rgb(55, 45, 30), egui::Align::RIGHT),
+        Author::RemoteUser(_) => (egui::Color32::from_rgb(30, 50, 40), egui::Align::LEFT),
         Author::System => (egui::Color32::from_rgb(35, 45, 55), egui::Align::LEFT),
     };
 
@@ -4674,9 +5345,10 @@ fn render_tree_from_node(
                     for (child_idx, (_child_id, child_node)) in children.iter().enumerate() {
                         let is_selected = selected_child_idx_opt.map_or(false, |idx| idx == child_idx);
 
-                        let author_label = match child_node.message.author {
+                        let author_label = match &child_node.message.author {
                             Author::User => "User",
-                            Author::Ai(ref model) => model,
+                            Author::RemoteUser(name) => name.as_str(),
+                            Author::Ai(model) => model.as_str(),
                             Author::System => "Sys",
                         };
                         let preview = child_node.message.body.chars().take(30).collect::<String>();
@@ -4783,10 +5455,345 @@ fn follow_if_watching_branch(tree: &mut ConversationTree, origin_id: usize, targ
     }
 }
 
+/// System to handle network connection attempts
+fn handle_network_connections(
+    mut commands: Commands,
+    mut chat: ResMut<ChatState>,
+    runtime: Res<TokioRuntime>,
+    pending: Option<ResMut<PendingConnection>>,
+    mut network_state: ResMut<NetworkState>,
+    network_channel: Option<Res<NetworkChannel>>,
+    mut canvas: ResMut<CanvasState>,
+) {
+    // Handle pending disconnect request
+    if chat.pending_disconnect {
+        chat.pending_disconnect = false;
+
+        if let Some(ref channel) = network_channel {
+            // Collect all local AI models from participants
+            let ai_models: Vec<String> = chat.tree.participants.values()
+                .filter_map(|p| {
+                    if let ParticipantKind::AI { model, .. } = &p.kind {
+                        Some(model.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+
+            // Send Leaving message with AI models
+            let _ = channel.outgoing_tx.send(NetworkMessage::Leaving {
+                user_id: network_state.local_user_id.clone(),
+                display_name: network_state.local_display_name.clone(),
+                ai_models,
+            });
+
+            // Add system message about disconnection
+            let server = network_state.connected_to.clone().unwrap_or_default();
+            let sys_msg = ChatMessage::new_system(format!("📤 Disconnected from {}", server));
+            let parent = chat.tree.ai_response_target.or(chat.tree.root);
+            chat.tree.add_message(parent, sys_msg);
+            canvas.layout_dirty = true;
+
+            // Clear network state
+            network_state.connected_to = None;
+            network_state.local_user_id.clear();
+            network_state.local_display_name.clear();
+            network_state.remote_users.clear();
+            network_state.remote_user_ai_models.clear();
+            network_state.online_users.clear();
+
+            // Remove network channel resource (this will drop the sender, closing the connection)
+            commands.remove_resource::<NetworkChannel>();
+        }
+    }
+
+    // Check if we need to start a new connection
+    if let Some((addr, display_name, user_id)) = chat.pending_connect.take() {
+        // Only start if not already pending
+        if pending.is_none() {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let addr_clone = addr.clone();
+            let user_id_clone = user_id.clone();
+            let display_name_clone = display_name.clone();
+
+            // Get AI participants from the conversation (not all available models)
+            let ai_models: Vec<String> = chat.tree.participants.values()
+                .filter_map(|p| {
+                    if let ParticipantKind::AI { model, .. } = &p.kind {
+                        Some(model.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+
+            runtime.0.spawn(async move {
+                let result = connect_to_server(&addr_clone, &user_id_clone, &display_name_clone, ai_models).await;
+                let _ = tx.send(result.map(|(rx, tx)| (rx, tx, user_id_clone, display_name_clone))
+                    .map_err(|e| e.to_string()));
+            });
+
+            commands.insert_resource(PendingConnection {
+                receiver: rx,
+                server_addr: addr,
+            });
+        }
+    }
+
+    // Check for connection results
+    if let Some(mut pending_conn) = pending {
+        match pending_conn.receiver.try_recv() {
+            Ok(Ok((incoming_rx, outgoing_tx, user_id, display_name))) => {
+                // Connection succeeded
+                println!("Connected to {} as {} ({})", pending_conn.server_addr, display_name, user_id);
+
+                // Update network state
+                network_state.connected_to = Some(pending_conn.server_addr.clone());
+                network_state.local_user_id = user_id;
+                network_state.local_display_name = display_name;
+                network_state.online_users.clear();
+                network_state.remote_users.clear();
+
+                // Insert the network channel
+                commands.insert_resource(NetworkChannel {
+                    incoming_rx,
+                    outgoing_tx,
+                });
+
+                // Close dialog
+                chat.show_connect_dialog = false;
+                chat.connect_status = None;
+
+                // Remove pending connection resource
+                commands.remove_resource::<PendingConnection>();
+            }
+            Ok(Err(error)) => {
+                // Connection failed
+                println!("Connection failed: {}", error);
+                chat.connect_status = Some(format!("Failed: {}", error));
+
+                // Remove pending connection resource
+                commands.remove_resource::<PendingConnection>();
+            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                // Still waiting
+            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                // Task panicked or was cancelled
+                chat.connect_status = Some("Connection cancelled".to_string());
+                commands.remove_resource::<PendingConnection>();
+            }
+        }
+    }
+}
+
+/// System to process incoming network messages
+fn process_network_messages(
+    mut network_channel: Option<ResMut<NetworkChannel>>,
+    mut network_state: ResMut<NetworkState>,
+    mut chat: ResMut<ChatState>,
+    mut canvas: ResMut<CanvasState>,
+) {
+    let Some(channel) = network_channel.as_mut() else { return };
+
+    while let Ok(msg) = channel.incoming_rx.try_recv() {
+        match msg {
+            NetworkMessage::UserList { users } => {
+                println!("Received user list: {:?}", users);
+                network_state.online_users.clear();
+
+                // Build system message listing all connected users
+                let mut user_descriptions: Vec<String> = Vec::new();
+
+                for (user_id, display_name) in users {
+                    network_state.remote_users.insert(user_id.clone(), display_name.clone());
+                    network_state.online_users.insert(user_id.clone());
+
+                    // Add remote participant to conversation if not already present
+                    let participant_id = Participant::remote_user_id(&user_id);
+                    if !chat.tree.participants.contains_key(&participant_id) {
+                        let server = network_state.connected_to.clone().unwrap_or_default();
+                        let participant = Participant::remote_user(&user_id, &display_name, &server);
+                        chat.tree.participants.insert(participant_id, participant);
+                    }
+
+                    user_descriptions.push(display_name.clone());
+                }
+
+                // Just show "Connected" - the existing clients will send MyParticipants with their AI models
+                let join_msg = ChatMessage::new_system("📥 Connected".to_string());
+                let parent = chat.tree.ai_response_target.or(chat.tree.root);
+                chat.tree.add_message(parent, join_msg);
+                canvas.layout_dirty = true;
+            }
+            NetworkMessage::UserJoined { user_id, display_name, ai_models } => {
+                println!("User joined: {} ({})", display_name, user_id);
+                network_state.remote_users.insert(user_id.clone(), display_name.clone());
+                network_state.remote_user_ai_models.insert(user_id.clone(), ai_models.clone());
+                network_state.online_users.insert(user_id.clone());
+
+                // Add remote participant
+                let participant_id = Participant::remote_user_id(&user_id);
+                if !chat.tree.participants.contains_key(&participant_id) {
+                    let server = network_state.connected_to.clone().unwrap_or_default();
+                    let participant = Participant::remote_user(&user_id, &display_name, &server);
+                    chat.tree.participants.insert(participant_id, participant);
+                }
+
+                // Send our participants (AI models) so the new client knows about them
+                let my_ai_models: Vec<String> = chat.tree.participants.values()
+                    .filter_map(|p| {
+                        if let ParticipantKind::AI { model, .. } = &p.kind {
+                            Some(model.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+
+                let _ = channel.outgoing_tx.send(NetworkMessage::MyParticipants {
+                    user_id: network_state.local_user_id.clone(),
+                    display_name: network_state.local_display_name.clone(),
+                    ai_models: my_ai_models,
+                });
+
+                // Add system message for join (include AI models if any)
+                let join_text = if ai_models.is_empty() {
+                    format!("📥 {} joined the conversation", display_name)
+                } else {
+                    format!("📥 {} joined the conversation ({})", display_name, ai_models.join(", "))
+                };
+                let join_msg = ChatMessage::new_system(join_text);
+                let parent = chat.tree.ai_response_target.or(chat.tree.root);
+                chat.tree.add_message(parent, join_msg);
+                canvas.layout_dirty = true;
+            }
+            NetworkMessage::UserLeft { user_id, display_name, ai_models } => {
+                println!("User left: {} ({})", display_name, user_id);
+                network_state.online_users.remove(&user_id);
+                // Keep in remote_users so their messages still display
+
+                // Add system message for leave (include AI models if any)
+                let leave_text = if ai_models.is_empty() {
+                    format!("📤 {} left the conversation", display_name)
+                } else {
+                    format!("📤 {} left the conversation ({})", display_name, ai_models.join(", "))
+                };
+                let leave_msg = ChatMessage::new_system(leave_text);
+                let parent = chat.tree.ai_response_target.or(chat.tree.root);
+                chat.tree.add_message(parent, leave_msg);
+                canvas.layout_dirty = true;
+            }
+            NetworkMessage::ParticipantAdded { user_id, display_name, ai_model } => {
+                println!("Participant added by {}: {}", display_name, ai_model);
+
+                // Track the AI model for this remote user
+                network_state.remote_user_ai_models
+                    .entry(user_id)
+                    .or_default()
+                    .push(ai_model.clone());
+
+                // Add system message announcing the new AI participant
+                let msg_text = format!("🤖 {} added {}", display_name, ai_model);
+                let sys_msg = ChatMessage::new_system(msg_text);
+                let parent = chat.tree.ai_response_target.or(chat.tree.root);
+                chat.tree.add_message(parent, sys_msg);
+                canvas.layout_dirty = true;
+            }
+            NetworkMessage::MyParticipants { user_id, display_name, ai_models } => {
+                println!("Received participants from {}: {:?}", display_name, ai_models);
+
+                // Track all AI models for this remote user
+                network_state.remote_user_ai_models
+                    .entry(user_id.clone())
+                    .or_default()
+                    .extend(ai_models.clone());
+
+                // Add system message showing this user and their AI models
+                let msg_text = if ai_models.is_empty() {
+                    format!("📥 Already here: {}", display_name)
+                } else {
+                    format!("📥 Already here: {} ({})", display_name, ai_models.join(", "))
+                };
+                let sys_msg = ChatMessage::new_system(msg_text);
+                let parent = chat.tree.ai_response_target.or(chat.tree.root);
+                chat.tree.add_message(parent, sys_msg);
+                canvas.layout_dirty = true;
+            }
+            NetworkMessage::Chat { node_id, from_user, display_name, content, parent, references } => {
+                println!("Received chat from {} ({}): {}", display_name, from_user, &content[..content.len().min(50)]);
+
+                // Convert global reference IDs to local IDs first
+                let local_refs: Vec<usize> = references.iter()
+                    .filter_map(|g| network_state.global_to_local.get(g).copied())
+                    .collect();
+
+                // Look up parent's local ID from global ID
+                // Fall back to current ai_response_target or root if parent not found
+                // But avoid using a reference as fallback parent (that would create duplicates)
+                let local_parent = parent
+                    .and_then(|g| network_state.global_to_local.get(&g).copied())
+                    .or_else(|| {
+                        // Fallback to ai_response_target, but only if it's not a reference
+                        chat.tree.ai_response_target.filter(|&target| !local_refs.contains(&target))
+                    })
+                    .or(chat.tree.root);
+
+                println!("  -> Adding under local parent: {:?}, refs: {:?}", local_parent, local_refs);
+
+                // Determine author
+                let author = if from_user.starts_with("ai_") {
+                    // AI message from remote client - include sender for attribution
+                    let model = from_user.strip_prefix("ai_").unwrap_or(&from_user);
+                    Author::Ai(format!("{}:{}", display_name, model))
+                } else {
+                    // Remote human user
+                    Author::RemoteUser(display_name.clone())
+                };
+
+                // Create message
+                let msg = ChatMessage { author, body: content };
+
+                // Add to tree with references
+                let local_id = chat.tree.add_message_with_refs(local_parent, msg, local_refs);
+
+                // Register global→local mapping
+                network_state.global_to_local.insert(node_id.clone(), local_id);
+                network_state.local_to_global.insert(local_id, node_id);
+
+                // Update global_id on the node
+                if let Some(node) = chat.tree.nodes.get_mut(&local_id) {
+                    node.global_id = Some(network_state.local_to_global.get(&local_id).unwrap().clone());
+                }
+
+                // Update view to show the new message
+                chat.tree.set_view(Some(local_id));
+                chat.tree.view_path = chat.tree.get_path_ids_to(Some(local_id));
+                chat.tree.set_ai_response_target(Some(local_id));
+
+                // Mark layout as needing refresh
+                canvas.layout_dirty = true;
+
+                println!("  -> Added as node {}", local_id);
+            }
+            NetworkMessage::Ping => {
+                // Could send Pong back, but for now just ignore
+            }
+            NetworkMessage::Pong => {
+                // Keepalive response, ignore
+            }
+            _ => {}
+        }
+    }
+}
+
 fn apply_ai_replies(
     mut chat: ResMut<ChatState>,
     mut channel: ResMut<ReplyChannel>,
     config: Res<Config>,
+    mut network_state: ResMut<NetworkState>,
+    network_channel: Option<ResMut<NetworkChannel>>,
 ) {
     while let Ok(stream_msg) = channel.receiver.try_recv() {
         let target_ai_node = stream_msg.target_ai_node;
@@ -4850,6 +5857,52 @@ fn apply_ai_replies(
                         channel.first_responder_claimed.remove(&parent_id);
                     }
                 }
+
+                // Broadcast completed AI response to network
+                if let Some(ref net_channel) = network_channel {
+                    // Extract all needed values first to avoid borrow issues
+                    let broadcast_info: Option<(Option<GlobalNodeId>, String, String, Option<usize>)> =
+                        chat.tree.nodes.get(&target_ai_node).map(|node| {
+                            let existing_global_id = node.global_id.clone();
+                            let from_user = match &node.message.author {
+                                Author::Ai(m) => format!("ai_{}", m),
+                                _ => "ai_unknown".to_string(),
+                            };
+                            let content = node.message.body.clone();
+                            let parent = node.parent;
+                            (existing_global_id, from_user, content, parent)
+                        });
+
+                    if let Some((existing_global_id, from_user, content, parent)) = broadcast_info {
+                        // Get or create global ID
+                        let global_id = if let Some(gid) = existing_global_id {
+                            gid
+                        } else {
+                            let gid = GlobalNodeId::new(&from_user);
+                            // Store mapping
+                            network_state.global_to_local.insert(gid.clone(), target_ai_node);
+                            network_state.local_to_global.insert(target_ai_node, gid.clone());
+                            // Update node
+                            if let Some(node) = chat.tree.nodes.get_mut(&target_ai_node) {
+                                node.global_id = Some(gid.clone());
+                            }
+                            gid
+                        };
+
+                        // Get parent's global ID
+                        let parent_global = parent.and_then(|p| network_state.local_to_global.get(&p).cloned());
+
+                        // Send the completed response (display_name is local user who triggered this AI)
+                        let _ = net_channel.outgoing_tx.send(NetworkMessage::Chat {
+                            node_id: global_id,
+                            from_user,
+                            display_name: network_state.local_display_name.clone(),
+                            content,
+                            parent: parent_global,
+                            references: vec![],
+                        });
+                    }
+                }
             }
 
             _ => {
@@ -4884,6 +5937,20 @@ fn save_conversation_on_exit(
 }
 
 fn main() {
+    let args = Args::parse();
+
+    // If --server is specified, run as a message routing server
+    if let Some(addr) = args.server_addr {
+        println!("Starting server on {}", addr);
+        let rt = Runtime::new().expect("failed to create Tokio runtime");
+        if let Err(e) = rt.block_on(run_server(&addr)) {
+            eprintln!("Server error: {}", e);
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    // Normal client mode - start Bevy app
     App::new()
         .add_plugins(
             DefaultPlugins
@@ -4899,7 +5966,7 @@ fn main() {
         )
         .add_plugins(EguiPlugin::default())
         .add_systems(Startup, startup)
-        .add_systems(Update, apply_ai_replies)
+        .add_systems(Update, (handle_network_connections, process_network_messages, apply_ai_replies))
         .add_systems(Last, save_conversation_on_exit)
         .add_systems(EguiPrimaryContextPass, (
             canvas_mindmap_ui,
