@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 use std::{fs, sync::Arc, sync::atomic::{AtomicBool, Ordering}, path::PathBuf, collections::HashSet};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -30,7 +32,6 @@ use tokio::runtime::Runtime;
 // TODO Scrolling within bubbles: Nodes with long text should only grow to a maximum size (80 lines, for example), then it should scroll the text when the user uses the mouse wheel or arrow keys while hovering over the selected(!) bubble. If the user selects a bubble and presses Enter, the bubble should change to text mode and allow selection and scrolling.
 // TODO Zoom should respect drawing area (no overlap with menu bar and artifacts area. Especially the input node is not behaving correctly, not only when it comes to respecting the drawing area.
 // TODO Delete branches
-// TODO Buttons currently show a "?", for example delete should have "X"
 // TODO Delete should only delete the selected node, the children should be connected to the deleted node's parent. To delete the whole "branch", Command+Click the delete button.
 // TODO Refactor -> break up the huge functions into smaller functions that separate UI from behavior; split into separate files; remove duplications; remove unused functions etc.; rename functions, fields, structures; should we use a different data structure for the tree, like a DAG?
 // TODO Cleanup: Add documentation. ...
@@ -5327,8 +5328,6 @@ fn startup(mut commands: Commands, _marker: NonSendMarker) {
         .and_then(|toml_str| toml::from_str(&toml_str).ok())
         .unwrap_or_default();
 
-    dbg!(&config);
-
     // Set window icon
     let (icon_rgba, icon_width, icon_height) = {
         let image = image::open(&config.app_icon)
@@ -6079,38 +6078,27 @@ fn process_network_messages(
                     let mut triggers = Vec::new();
                     if let Some(node) = chat.tree.nodes.get(&local_id) {
                         let msg_author = node.message.author.clone();
-                        println!("  -> Auto-respond check: node branch = {:?}", node.branch);
                         if let Some(branch_id) = node.branch {
                             if let Some(branch) = chat.tree.get_branch(branch_id) {
-                                println!("  -> Branch {} has {} participants: {:?}", branch_id, branch.participants.len(), branch.participants);
                                 for participant_id in &branch.participants {
                                     if let Some(participant) = chat.tree.get_participant(participant_id) {
-                                        if let ParticipantKind::AI { model, auto_respond, .. } = &participant.kind {
-                                            println!("  -> AI participant '{}': auto_respond={}", model, auto_respond);
-                                            if *auto_respond {
-                                                // Don't auto-respond to own message (for remote AI messages)
-                                                if msg_author != Author::Ai(model.clone()) {
-                                                    println!("  -> Triggering auto-respond for '{}'", model);
-                                                    triggers.push((
-                                                        local_id,
-                                                        model.clone(),
-                                                        branch_id,
-                                                    ));
-                                                }
+                                        if let ParticipantKind::AI { model, auto_respond: true, .. } = &participant.kind {
+                                            // Don't auto-respond to own message (for remote AI messages)
+                                            if msg_author != Author::Ai(model.clone()) {
+                                                triggers.push((
+                                                    local_id,
+                                                    model.clone(),
+                                                    branch_id,
+                                                ));
                                             }
                                         }
                                     }
                                 }
-                            } else {
-                                println!("  -> Branch {} not found!", branch_id);
                             }
-                        } else {
-                            println!("  -> Node has no branch!");
                         }
                     }
                     triggers
                 };
-                println!("  -> Queued {} auto-responses", auto_triggers.len());
                 chat.pending_auto_responses.extend(auto_triggers);
             }
             NetworkMessage::Ping => {
