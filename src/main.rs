@@ -90,6 +90,10 @@ struct Args {
     /// Run as a message routing server (e.g., --server 0.0.0.0:9999)
     #[arg(long = "server", value_name = "ADDR")]
     server_addr: Option<String>,
+
+    /// Override username (useful for testing multi-user locally)
+    #[arg(long = "as", value_name = "NAME")]
+    username_override: Option<String>,
 }
 
 /// Available Ollama models
@@ -5311,10 +5315,15 @@ fn prune_empty_system_branch(tree: &mut ConversationTree, node_id: usize) {
 fn startup(mut commands: Commands, _marker: NonSendMarker) {
     let args = Args::parse();
 
-    let config: Config = std::fs::read_to_string("./config.toml")
+    let mut config: Config = std::fs::read_to_string("./config.toml")
         .ok()
         .and_then(|toml_str| toml::from_str(&toml_str).ok())
         .unwrap_or_default();
+
+    // Override username if --as is specified
+    if let Some(name) = args.username_override {
+        config.username = name;
+    }
 
     // Set window icon
     let (icon_rgba, icon_width, icon_height) = {

@@ -63,6 +63,7 @@ Options:
   -c, --conversation <PATH>  Load conversation from a JSON transcript file
   -l, --latest               Load the most recent conversation
       --server <ADDR>        Run as a message routing server (e.g., 0.0.0.0:9999)
+      --as <NAME>            Override username (useful for testing multi-user locally)
   -h, --help                 Print help
 ```
 
