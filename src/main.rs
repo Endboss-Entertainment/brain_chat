@@ -1,29 +1,37 @@
-#![allow(dead_code)]
+#![allow(clippy::too_many_arguments)]
 
-use std::{fs, sync::Arc, sync::atomic::{AtomicBool, Ordering}, path::PathBuf, collections::HashSet};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Mutex as TokioMutex;
 use bevy::{
     app::{App, AppExit, Last, Startup, Update},
     ecs::system::NonSendMarker,
-    input::{keyboard::{KeyCode, KeyboardInput}, ButtonInput, ButtonState},
+    input::{
+        ButtonInput, ButtonState,
+        keyboard::{KeyCode, KeyboardInput},
+    },
     prelude::*,
-    render::view::screenshot::{save_to_disk, Screenshot},
+    render::view::screenshot::{Screenshot, save_to_disk},
     tasks::futures_lite::StreamExt,
     window::{Window, WindowPlugin},
     winit::WINIT_WINDOWS,
 };
 use bevy_egui::{
-    egui::{self, FontData, FontDefinitions, FontFamily, FontId, TextStyle},
     EguiContexts, EguiPlugin, EguiPrimaryContextPass,
+    egui::{self, FontData, FontDefinitions, FontFamily, FontId, TextStyle},
 };
 use chrono::Utc;
 use clap::Parser;
-use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    sync::atomic::{AtomicBool, Ordering},
+};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Runtime;
+use tokio::sync::Mutex as TokioMutex;
 
 // TODO Server: "Create room" UI
 // TODO Server: Room secrets
@@ -125,7 +133,9 @@ struct Config {
     #[serde(default = "default_username")]
     username: String,
     // Note: artifacts_folder is deprecated - artifacts are now stored in conversation subfolders
+    // Kept for backward compatibility when loading old config files
     #[serde(default, skip_serializing)]
+    #[allow(dead_code)]
     artifacts_folder: Option<PathBuf>,
 }
 
@@ -177,19 +187,45 @@ impl GlobalNodeId {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum NetworkMessage {
     /// Client announces itself when connecting
-    Join { user_id: String, display_name: String, ai_models: Vec<String> },
+    Join {
+        user_id: String,
+        display_name: String,
+        ai_models: Vec<String>,
+    },
     /// Server broadcasts when someone joins
-    UserJoined { user_id: String, display_name: String, ai_models: Vec<String> },
+    UserJoined {
+        user_id: String,
+        display_name: String,
+        ai_models: Vec<String>,
+    },
     /// Server broadcasts when someone leaves
-    UserLeft { user_id: String, display_name: String, ai_models: Vec<String> },
+    UserLeft {
+        user_id: String,
+        display_name: String,
+        ai_models: Vec<String>,
+    },
     /// Server sends list of current users to new client
-    UserList { users: Vec<(String, String)> }, // (user_id, display_name)
+    UserList {
+        users: Vec<(String, String)>,
+    }, // (user_id, display_name)
     /// Client announces they added an AI participant
-    ParticipantAdded { user_id: String, display_name: String, ai_model: String },
+    ParticipantAdded {
+        user_id: String,
+        display_name: String,
+        ai_model: String,
+    },
     /// Client announces all its participants (sent in response to UserJoined/UserList)
-    MyParticipants { user_id: String, display_name: String, ai_models: Vec<String> },
+    MyParticipants {
+        user_id: String,
+        display_name: String,
+        ai_models: Vec<String>,
+    },
     /// Client announces they are leaving (sent before disconnect)
-    Leaving { user_id: String, display_name: String, ai_models: Vec<String> },
+    Leaving {
+        user_id: String,
+        display_name: String,
+        ai_models: Vec<String>,
+    },
     /// Chat message from any participant
     Chat {
         /// Unique ID for this message (so we can reference it)
@@ -284,7 +320,11 @@ async fn handle_client(socket: TcpStream, clients: ClientMap) {
     };
 
     let (user_id, display_name, ai_models) = match join_msg {
-        NetworkMessage::Join { user_id, display_name, ai_models } => (user_id, display_name, ai_models),
+        NetworkMessage::Join {
+            user_id,
+            display_name,
+            ai_models,
+        } => (user_id, display_name, ai_models),
         _ => {
             eprintln!("First message must be Join, got: {:?}", join_msg);
             return;
@@ -448,8 +488,13 @@ struct NetworkChannel {
 
 /// Result type for connection attempts
 type ConnectionResult = Result<
-    (tokio::sync::mpsc::UnboundedReceiver<NetworkMessage>, tokio::sync::mpsc::UnboundedSender<NetworkMessage>, String, String),
-    String
+    (
+        tokio::sync::mpsc::UnboundedReceiver<NetworkMessage>,
+        tokio::sync::mpsc::UnboundedSender<NetworkMessage>,
+        String,
+        String,
+    ),
+    String,
 >;
 
 /// Pending connection attempt
@@ -494,10 +539,10 @@ async fn connect_to_server(
     tokio::spawn(async move {
         let mut lines = BufReader::new(reader).lines();
         while let Ok(Some(line)) = lines.next_line().await {
-            if let Ok(msg) = serde_json::from_str::<NetworkMessage>(&line) {
-                if incoming_tx.send(msg).is_err() {
-                    break; // Channel closed
-                }
+            if let Ok(msg) = serde_json::from_str::<NetworkMessage>(&line)
+                && incoming_tx.send(msg).is_err()
+            {
+                break; // Channel closed
             }
         }
     });
@@ -582,7 +627,8 @@ struct ConversationTree {
     /// ID of the root node
     root: Option<usize>,
     /// ID of the currently active node (the leaf we're working from)
-    #[serde(alias = "current")] // Backward compat: load older transcripts that used the name `current`
+    #[serde(alias = "current")]
+    // Backward compat: load older transcripts that used the name `current`
     ai_response_target: Option<usize>,
     /// Next available node ID
     next_id: usize,
@@ -662,15 +708,18 @@ impl ConversationTree {
             } else {
                 // Validate that view_path is a valid parent->child chain starting at root
                 let mut iter = self.view_path.iter();
-                valid = match iter.next() {
-                    Some(&first) if Some(first) == Some(root_id) => true,
-                    _ => false,
-                };
+                valid = matches!(iter.next(), Some(&first) if first == root_id);
                 if valid {
                     let mut prev = root_id;
                     for &id in iter {
-                        let Some(prev_node) = self.nodes.get(&prev) else { valid = false; break; };
-                        if !prev_node.children.contains(&id) { valid = false; break; }
+                        let Some(prev_node) = self.nodes.get(&prev) else {
+                            valid = false;
+                            break;
+                        };
+                        if !prev_node.children.contains(&id) {
+                            valid = false;
+                            break;
+                        }
                         prev = id;
                     }
                 }
@@ -681,8 +730,16 @@ impl ConversationTree {
                 let mut current = root_id;
                 loop {
                     self.view_path.push(current);
-                    let next = if let Some(node) = self.nodes.get(&current) { node.children.first().copied() } else { None };
-                    if let Some(n) = next { current = n; } else { break; }
+                    let next = if let Some(node) = self.nodes.get(&current) {
+                        node.children.first().copied()
+                    } else {
+                        None
+                    };
+                    if let Some(n) = next {
+                        current = n;
+                    } else {
+                        break;
+                    }
                 }
             }
             // Ensure view_position points to the last rendered id
@@ -696,11 +753,11 @@ impl ConversationTree {
         }
 
         // Ensure insertion target exists
-        if self.ai_response_target.is_none() {
-            if let Some(root_id) = self.root {
-                let leaf = self.find_leaf_from(root_id);
-                self.ai_response_target = Some(leaf);
-            }
+        if self.ai_response_target.is_none()
+            && let Some(root_id) = self.root
+        {
+            let leaf = self.find_leaf_from(root_id);
+            self.ai_response_target = Some(leaf);
         }
     }
 
@@ -713,18 +770,25 @@ impl ConversationTree {
     /// - Auto-extends view_path by FIRST child repeatedly (to honor auto-expansion rule).
     fn repair_after_deletions(&mut self, deleted: &HashSet<usize>, fallback_parent: Option<usize>) {
         // Remove deleted ids from view_path
-        self.view_path.retain(|id| !deleted.contains(id) && self.nodes.contains_key(id));
+        self.view_path
+            .retain(|id| !deleted.contains(id) && self.nodes.contains_key(id));
 
         // If view_path is empty but we still have a root, rebuild from root via FIRST child walk
-        if self.view_path.is_empty() {
-            if let Some(root_id) = self.root {
-                if self.nodes.contains_key(&root_id) {
-                    let mut current = root_id;
-                    loop {
-                        self.view_path.push(current);
-                        let next = if let Some(node) = self.nodes.get(&current) { node.children.first().copied() } else { None };
-                        if let Some(n) = next { current = n; } else { break; }
-                    }
+        if self.view_path.is_empty()
+            && let Some(root_id) = self.root
+            && self.nodes.contains_key(&root_id)
+        {
+            let mut current = root_id;
+            loop {
+                self.view_path.push(current);
+                let next = self
+                    .nodes
+                    .get(&current)
+                    .and_then(|n| n.children.first().copied());
+                if let Some(n) = next {
+                    current = n;
+                } else {
+                    break;
                 }
             }
         }
@@ -754,8 +818,16 @@ impl ConversationTree {
 
         // Auto-extend view_path by first children repeatedly (honor auto-expansion)
         loop {
-            let next = self.view_path.last().and_then(|last| self.nodes.get(last)).and_then(|n| n.children.first().copied());
-            if let Some(child) = next { self.view_path.push(child); } else { break; }
+            let next = self
+                .view_path
+                .last()
+                .and_then(|last| self.nodes.get(last))
+                .and_then(|n| n.children.first().copied());
+            if let Some(child) = next {
+                self.view_path.push(child);
+            } else {
+                break;
+            }
         }
     }
 
@@ -766,7 +838,12 @@ impl ConversationTree {
     }
 
     /// Add a new message with references to other nodes
-    fn add_message_with_refs(&mut self, parent: Option<usize>, message: ChatMessage, references: Vec<usize>) -> usize {
+    fn add_message_with_refs(
+        &mut self,
+        parent: Option<usize>,
+        message: ChatMessage,
+        references: Vec<usize>,
+    ) -> usize {
         let new_id = self.add_child_to(parent, message);
         if let Some(node) = self.nodes.get_mut(&new_id) {
             node.references = references;
@@ -838,7 +915,9 @@ impl ConversationTree {
     fn is_ancestor_of(&self, ancestor: usize, node: usize) -> bool {
         let mut current = Some(node);
         while let Some(id) = current {
-            if id == ancestor { return true; }
+            if id == ancestor {
+                return true;
+            }
             current = self.nodes.get(&id).and_then(|n| n.parent);
         }
         false
@@ -901,110 +980,6 @@ impl ConversationTree {
         }
     }
 
-    /// Move view position to parent node (up the tree)
-    fn move_view_to_parent(&mut self) -> bool {
-        if let Some(view_id) = self.view_position {
-            if let Some(node) = self.nodes.get(&view_id) {
-                if let Some(parent_id) = node.parent {
-                    self.view_position = Some(parent_id);
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    /// Move view position to a child node (down the tree)
-    fn move_view_to_child(&mut self, child_index: usize) -> bool {
-        if let Some(view_id) = self.view_position {
-            if let Some(node) = self.nodes.get(&view_id) {
-                if child_index < node.children.len() {
-                    let child_id = node.children[child_index];
-                    let leaf = self.find_leaf_from(child_id);
-                    self.view_position = Some(leaf);
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    /// Check if we can move view up
-    fn can_view_move_up(&self) -> bool {
-        if let Some(view_id) = self.view_position {
-            if let Some(node) = self.nodes.get(&view_id) {
-                return node.parent.is_some();
-            }
-        }
-        false
-    }
-
-    /// Get the number of children at view position
-    fn view_children_count(&self) -> usize {
-        if let Some(view_id) = self.view_position {
-            if let Some(node) = self.nodes.get(&view_id) {
-                return node.children.len();
-            }
-        }
-        0
-    }
-
-    /// Get view position's sibling information (for branch navigation)
-    fn get_view_sibling_info(&self) -> Option<(usize, usize)> {
-        if let Some(view_id) = self.view_position {
-            if let Some(node) = self.nodes.get(&view_id) {
-                if let Some(parent_id) = node.parent {
-                    if let Some(parent) = self.nodes.get(&parent_id) {
-                        for (index, &child_id) in parent.children.iter().enumerate() {
-                            if child_id == view_id {
-                                return Some((index, parent.children.len()));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        None
-    }
-
-    /// Move view position to the previous sibling (same level, different branch)
-    fn move_view_to_previous_sibling(&mut self) -> bool {
-        if let Some((current_index, _total)) = self.get_view_sibling_info() {
-            if current_index > 0 {
-                if let Some(view_id) = self.view_position {
-                    if let Some(node) = self.nodes.get(&view_id) {
-                        if let Some(parent_id) = node.parent {
-                            if let Some(parent) = self.nodes.get(&parent_id) {
-                                self.view_position = Some(parent.children[current_index - 1]);
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        false
-    }
-
-    /// Move view position to the next sibling (same level, different branch)
-    fn move_view_to_next_sibling(&mut self) -> bool {
-        if let Some((current_index, total)) = self.get_view_sibling_info() {
-            if current_index < total - 1 {
-                if let Some(view_id) = self.view_position {
-                    if let Some(node) = self.nodes.get(&view_id) {
-                        if let Some(parent_id) = node.parent {
-                            if let Some(parent) = self.nodes.get(&parent_id) {
-                                self.view_position = Some(parent.children[current_index + 1]);
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        false
-    }
-
     /// Convert from old linear history format
     fn from_history(history: &[ChatMessage]) -> Self {
         let mut tree = Self::new();
@@ -1030,47 +1005,8 @@ impl ConversationTree {
 
     fn ensure_participant(&mut self, participant: Participant) {
         if !self.participants.contains_key(&participant.id) {
-            self.participants.insert(participant.id.clone(), participant);
-        }
-    }
-
-    fn ensure_local_user(&mut self) {
-        self.ensure_participant(Participant::local_user());
-    }
-
-    fn ensure_ai_participant(&mut self, model: &str) {
-        self.ensure_participant(Participant::ai(model));
-    }
-
-    fn get_author_display_name(&self, author: &Author) -> String {
-        match author {
-            Author::User => self.get_participant(&Participant::LOCAL_USER_ID.to_string())
-                .map(|p| p.display_name.clone())
-                .unwrap_or_else(|| "You".to_string()),
-            Author::RemoteUser(name) => name.clone(),
-            Author::Ai(model) => self.get_participant(&Participant::ai_id(model))
-                .map(|p| p.display_name.clone())
-                .unwrap_or_else(|| model.clone()),
-            Author::System => "System".to_string(),
-        }
-    }
-
-    // === Lane Management ===
-
-    fn set_active_lane(&mut self, index: usize) -> bool {
-        if index < self.lanes.len() {
-            self.active_lane = Some(index);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn update_active_lane_head(&mut self, head_node: Option<usize>) {
-        if let Some(idx) = self.active_lane {
-            if let Some(lane) = self.lanes.get_mut(idx) {
-                lane.head_node = head_node;
-            }
+            self.participants
+                .insert(participant.id.clone(), participant);
         }
     }
 
@@ -1099,12 +1035,16 @@ impl ConversationTree {
         self.next_branch_id += 1;
 
         // Get the parent branch from the fork node
-        let parent_branch = self.nodes.get(&fork_node)
+        let parent_branch = self
+            .nodes
+            .get(&fork_node)
             .and_then(|n| n.branch)
             .unwrap_or(0);
 
         // Copy participants from parent branch
-        let participants = self.branches.get(&parent_branch)
+        let participants = self
+            .branches
+            .get(&parent_branch)
             .map(|b| b.participants.clone())
             .unwrap_or_else(|| vec![Participant::LOCAL_USER_ID.to_string()]);
 
@@ -1116,10 +1056,15 @@ impl ConversationTree {
 
     /// Get the name/label for a branch (uses name if set, otherwise "Branch N")
     fn get_branch_label(&self, id: BranchId) -> String {
-        self.branches.get(&id)
+        self.branches
+            .get(&id)
             .and_then(|b| b.name.clone())
             .unwrap_or_else(|| {
-                if id == 0 { "Main".to_string() } else { format!("Branch {}", id) }
+                if id == 0 {
+                    "Main".to_string()
+                } else {
+                    format!("Branch {}", id)
+                }
             })
     }
 }
@@ -1133,24 +1078,33 @@ struct ChatMessage {
 
 impl ChatMessage {
     fn new_ai(body: String, model: String) -> Self {
-        Self { author: Author::Ai(model), body }
+        Self {
+            author: Author::Ai(model),
+            body,
+        }
     }
 
     fn new_user(body: String) -> Self {
-        Self { author: Author::User, body }
+        Self {
+            author: Author::User,
+            body,
+        }
     }
 
     fn new_system(body: String) -> Self {
-        Self { author: Author::System, body }
+        Self {
+            author: Author::System,
+            body,
+        }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "PascalCase")]
 enum Author {
-    Ai(String),          // The String is the model name
-    User,                // Local user
-    RemoteUser(String),  // Remote user (display name)
+    Ai(String),         // The String is the model name
+    User,               // Local user
+    RemoteUser(String), // Remote user (display name)
     System,
 }
 
@@ -1181,7 +1135,10 @@ impl<'de> Deserialize<'de> for Author {
                     "Ai" => Ok(Author::Ai("unknown".to_string())),
                     "User" => Ok(Author::User),
                     "System" => Ok(Author::System),
-                    _ => Err(de::Error::unknown_variant(value, &["Ai", "User", "RemoteUser", "System"])),
+                    _ => Err(de::Error::unknown_variant(
+                        value,
+                        &["Ai", "User", "RemoteUser", "System"],
+                    )),
                 }
             }
 
@@ -1190,7 +1147,9 @@ impl<'de> Deserialize<'de> for Author {
                 M: MapAccess<'de>,
             {
                 // New format: {"Ai": "model-name"} or {"User": null} or {"RemoteUser": "name"} etc.
-                let key: String = map.next_key()?.ok_or_else(|| de::Error::custom("empty map"))?;
+                let key: String = map
+                    .next_key()?
+                    .ok_or_else(|| de::Error::custom("empty map"))?;
 
                 match key.as_str() {
                     "Ai" => {
@@ -1209,7 +1168,10 @@ impl<'de> Deserialize<'de> for Author {
                         let _: Option<()> = map.next_value()?;
                         Ok(Author::System)
                     }
-                    _ => Err(de::Error::unknown_variant(&key, &["Ai", "User", "RemoteUser", "System"])),
+                    _ => Err(de::Error::unknown_variant(
+                        &key,
+                        &["Ai", "User", "RemoteUser", "System"],
+                    )),
                 }
             }
         }
@@ -1267,7 +1229,11 @@ impl Participant {
         Self {
             id: Self::ai_id(model),
             display_name: model.to_string(),
-            kind: ParticipantKind::AI { model: model.to_string(), persona, auto_respond: false },
+            kind: ParticipantKind::AI {
+                model: model.to_string(),
+                persona,
+                auto_respond: false,
+            },
             color: [80, 130, 180], // Blue
         }
     }
@@ -1311,7 +1277,9 @@ impl Participant {
         Self {
             id: format!("remote_{}", user_id),
             display_name: display_name.to_string(),
-            kind: ParticipantKind::RemoteUser { server: server.to_string() },
+            kind: ParticipantKind::RemoteUser {
+                server: server.to_string(),
+            },
             color: [100, 180, 100], // Green for remote users
         }
     }
@@ -1331,7 +1299,10 @@ struct ConversationLane {
 
 impl ConversationLane {
     fn new(participant_id: ParticipantId) -> Self {
-        Self { participant_id, head_node: None }
+        Self {
+            participant_id,
+            head_node: None,
+        }
     }
 }
 
@@ -1365,19 +1336,18 @@ impl Branch {
         }
     }
 
-    fn fork_from(id: BranchId, parent: BranchId, fork_node: usize, participants: Vec<ParticipantId>) -> Self {
+    fn fork_from(
+        id: BranchId,
+        parent: BranchId,
+        fork_node: usize,
+        participants: Vec<ParticipantId>,
+    ) -> Self {
         Self {
             id,
             parent_branch: Some(parent),
             fork_node: Some(fork_node),
             participants,
             name: None,
-        }
-    }
-
-    fn add_participant(&mut self, participant_id: ParticipantId) {
-        if !self.participants.contains(&participant_id) {
-            self.participants.push(participant_id);
         }
     }
 }
@@ -1391,8 +1361,6 @@ struct ChatState {
     input: String,
     /// Caret position for the text‑edit widget.
     caret: usize,
-    /// Height of the input area (user-resizable)
-    input_area_height: f32,
     /// Selected branch index when navigating
     selected_branch: usize,
     /// Node we want to scroll to (runtime only)
@@ -1446,7 +1414,9 @@ impl ChatState {
         // Append System messages to the currently viewed branch's leaf.
         // If the tree is empty, create a root System node.
         let parent = self.tree.view_path.last().copied();
-        let new_id = self.tree.add_message(parent, ChatMessage::new_system(text.into()));
+        let new_id = self
+            .tree
+            .add_message(parent, ChatMessage::new_system(text.into()));
 
         // Update the authoritative render path to the new node and advance selection/view
         self.tree.view_path = self.tree.get_path_ids_to(Some(new_id));
@@ -1467,45 +1437,43 @@ impl ChatState {
         let target_id = ai_node_id.or(self.tree.ai_response_target);
 
         // Remove the AI node if it's an AI message
-        if let Some(current_id) = target_id {
-            if let Some(node) = self.tree.nodes.get(&current_id) {
-                if matches!(node.message.author, Author::Ai(_)) {
-                    fallback_parent = node.parent;
-                    if let Some(parent) = fallback_parent {
-                        if let Some(parent_node) = self.tree.nodes.get_mut(&parent) {
-                            parent_node.children.retain(|&id| id != current_id);
-                        }
-                    } else {
-                        // If AI node is root (unlikely), clear root later via repair
-                    }
-                    self.tree.nodes.remove(&current_id);
-                    deleted.insert(current_id);
+        if let Some(current_id) = target_id
+            && let Some(node) = self.tree.nodes.get(&current_id)
+            && matches!(node.message.author, Author::Ai(_))
+        {
+            fallback_parent = node.parent;
+            if let Some(parent) = fallback_parent {
+                if let Some(parent_node) = self.tree.nodes.get_mut(&parent) {
+                    parent_node.children.retain(|&id| id != current_id);
                 }
+            } else {
+                // If AI node is root (unlikely), clear root later via repair
             }
+            self.tree.nodes.remove(&current_id);
+            deleted.insert(current_id);
         }
 
         // If the parent of the deleted AI node is a User node, remove it and move text back to input
-        if let Some(user_node_id) = fallback_parent {
-            if let Some(node) = self.tree.nodes.get(&user_node_id) {
-                if node.message.author == Author::User {
-                    // Move message text back to input buffer
-                    self.input = node.message.body.clone();
-                    self.caret = self.input.len();
+        if let Some(user_node_id) = fallback_parent
+            && let Some(node) = self.tree.nodes.get(&user_node_id)
+            && node.message.author == Author::User
+        {
+            // Move message text back to input buffer
+            self.input = node.message.body.clone();
+            self.caret = self.input.len();
 
-                    let user_parent = node.parent;
-                    if let Some(parent) = user_parent {
-                        if let Some(parent_node) = self.tree.nodes.get_mut(&parent) {
-                            parent_node.children.retain(|&id| id != user_node_id);
-                        }
-                    } else {
-                        // Deleting root user => clear root in repair
-                        self.tree.root = None;
-                    }
-                    fallback_parent = user_parent;
-                    self.tree.nodes.remove(&user_node_id);
-                    deleted.insert(user_node_id);
+            let user_parent = node.parent;
+            if let Some(parent) = user_parent {
+                if let Some(parent_node) = self.tree.nodes.get_mut(&parent) {
+                    parent_node.children.retain(|&id| id != user_node_id);
                 }
+            } else {
+                // Deleting root user => clear root in repair
+                self.tree.root = None;
             }
+            fallback_parent = user_parent;
+            self.tree.nodes.remove(&user_node_id);
+            deleted.insert(user_node_id);
         }
 
         if !deleted.is_empty() {
@@ -1523,7 +1491,6 @@ impl Default for ChatState {
             tree: ConversationTree::new(),
             input: String::new(),
             caret: 0,
-            input_area_height: 120.0,
             selected_branch: 0,
             pending_scroll_to: None,
             input_participant: None,
@@ -1553,7 +1520,7 @@ struct EguiStyleReady;
 /// Canvas layout constants
 const NODE_WIDTH: f32 = 300.0;
 const NODE_HEIGHT: f32 = 80.0;
-const HORIZONTAL_GAP: f32 = 150.0;  // Gap between sibling nodes/branches
+const HORIZONTAL_GAP: f32 = 150.0; // Gap between sibling nodes/branches
 const VERTICAL_GAP: f32 = 60.0;
 #[allow(dead_code)]
 const BRANCH_GAP: f32 = 300.0; // Unused - kept for reference
@@ -1671,78 +1638,12 @@ impl CanvasState {
     }
 }
 
-/// Compute subtree widths for layout algorithm
-fn compute_subtree_widths(
-    tree: &ConversationTree,
-    node_id: usize,
-    widths: &mut std::collections::HashMap<usize, f32>,
-) -> f32 {
-    let node = match tree.nodes.get(&node_id) {
-        Some(n) => n,
-        None => return NODE_WIDTH,
-    };
-
-    if node.children.is_empty() {
-        let width = NODE_WIDTH;
-        widths.insert(node_id, width);
-        return width;
-    }
-
-    let children_total: f32 = node.children.iter()
-        .map(|&cid| compute_subtree_widths(tree, cid, widths))
-        .sum();
-
-    let total_width = children_total + HORIZONTAL_GAP * (node.children.len().saturating_sub(1)) as f32;
-    let width = total_width.max(NODE_WIDTH);
-    widths.insert(node_id, width);
-    width
-}
-
-/// Assign positions to nodes in a top-down tree layout
-fn assign_positions(
-    tree: &ConversationTree,
-    node_id: usize,
-    center_x: f32,
-    y: f32,
-    widths: &std::collections::HashMap<usize, f32>,
-    canvas: &mut CanvasState,
-) {
-    let node = match tree.nodes.get(&node_id) {
-        Some(n) => n,
-        None => return,
-    };
-
-    // Check for user override
-    let pos = if let Some((ox, oy)) = node.position_override {
-        egui::Pos2::new(ox, oy)
-    } else {
-        egui::Pos2::new(center_x, y)
-    };
-
-    canvas.node_positions.insert(node_id, pos);
-
-    // Position children
-    if !node.children.is_empty() {
-        let children_total: f32 = node.children.iter()
-            .map(|&cid| widths.get(&cid).copied().unwrap_or(NODE_WIDTH))
-            .sum();
-        let gaps = HORIZONTAL_GAP * (node.children.len().saturating_sub(1)) as f32;
-        let total_width = children_total + gaps;
-
-        let mut current_x = center_x - total_width / 2.0;
-        let child_y = y + NODE_HEIGHT + VERTICAL_GAP;
-
-        for &child_id in &node.children {
-            let child_width = widths.get(&child_id).copied().unwrap_or(NODE_WIDTH);
-            let child_center_x = current_x + child_width / 2.0;
-            assign_positions(tree, child_id, child_center_x, child_y, widths, canvas);
-            current_x += child_width + HORIZONTAL_GAP;
-        }
-    }
-}
-
 /// Compute layout for the entire tree, including input node position
-fn compute_tree_layout(tree: &ConversationTree, canvas: &mut CanvasState, selected_id: Option<usize>) {
+fn compute_tree_layout(
+    tree: &ConversationTree,
+    canvas: &mut CanvasState,
+    selected_id: Option<usize>,
+) {
     canvas.node_positions.clear();
     canvas.input_position = None;
     canvas.input_parent_id = None;
@@ -1792,7 +1693,8 @@ fn assign_initial_positions(
 
     // Initially spread children evenly with basic gap
     let num_children = node.children.len();
-    let total_width = (num_children as f32) * NODE_WIDTH + ((num_children - 1) as f32) * HORIZONTAL_GAP;
+    let total_width =
+        (num_children as f32) * NODE_WIDTH + ((num_children - 1) as f32) * HORIZONTAL_GAP;
     let mut current_x = center_x - total_width / 2.0;
 
     for &child_id in &node.children {
@@ -1803,7 +1705,11 @@ fn assign_initial_positions(
 }
 
 /// Get the horizontal extent (min_x, max_x) of an entire subtree
-fn get_subtree_extent(tree: &ConversationTree, node_id: usize, canvas: &CanvasState) -> Option<(f32, f32)> {
+fn get_subtree_extent(
+    tree: &ConversationTree,
+    node_id: usize,
+    canvas: &CanvasState,
+) -> Option<(f32, f32)> {
     let pos = canvas.node_positions.get(&node_id)?;
     let mut min_x = pos.x - NODE_WIDTH / 2.0;
     let mut max_x = pos.x + NODE_WIDTH / 2.0;
@@ -1853,10 +1759,10 @@ fn fix_subtree_overlaps(tree: &ConversationTree, node_id: usize, canvas: &mut Ca
         let left_child = node.children[i];
         let right_child = node.children[i + 1];
 
-        if let (Some((_, left_max)), Some((right_min, _))) =
-            (get_subtree_extent(tree, left_child, canvas),
-             get_subtree_extent(tree, right_child, canvas))
-        {
+        if let (Some((_, left_max)), Some((right_min, _))) = (
+            get_subtree_extent(tree, left_child, canvas),
+            get_subtree_extent(tree, right_child, canvas),
+        ) {
             let overlap = left_max + HORIZONTAL_GAP - right_min;
             if overlap > 0.0 {
                 // Shift right child and all subsequent siblings
@@ -1872,10 +1778,10 @@ fn fix_subtree_overlaps(tree: &ConversationTree, node_id: usize, canvas: &mut Ca
         let first_child = node.children[0];
         let last_child = *node.children.last().unwrap();
 
-        if let (Some((left_min, _)), Some((_, right_max))) =
-            (get_subtree_extent(tree, first_child, canvas),
-             get_subtree_extent(tree, last_child, canvas))
-        {
+        if let (Some((left_min, _)), Some((_, right_max))) = (
+            get_subtree_extent(tree, first_child, canvas),
+            get_subtree_extent(tree, last_child, canvas),
+        ) {
             let children_center = (left_min + right_max) / 2.0;
             let offset = parent_pos.x - children_center;
 
@@ -1889,7 +1795,12 @@ fn fix_subtree_overlaps(tree: &ConversationTree, node_id: usize, canvas: &mut Ca
 }
 
 /// Position the input bubble after the selected node's children
-fn position_input_bubble(tree: &ConversationTree, selected_id: usize, canvas: &mut CanvasState, _selected_id_opt: Option<usize>) {
+fn position_input_bubble(
+    tree: &ConversationTree,
+    selected_id: usize,
+    canvas: &mut CanvasState,
+    _selected_id_opt: Option<usize>,
+) {
     let node = match tree.nodes.get(&selected_id) {
         Some(n) => n,
         None => return,
@@ -1927,7 +1838,7 @@ fn compute_node_heights(
 ) {
     canvas.node_heights.clear();
 
-    for (&node_id, _) in &canvas.node_positions {
+    for &node_id in canvas.node_positions.keys() {
         if let Some(node) = tree.nodes.get(&node_id) {
             let is_selected = selected_id == Some(node_id);
             let height = if is_selected {
@@ -1954,14 +1865,23 @@ fn compute_node_heights(
 }
 
 /// Get cached node height or calculate estimate as fallback
-fn get_node_height(canvas: &CanvasState, node: &ConversationNode, node_id: usize, is_selected: bool) -> f32 {
-    canvas.node_heights.get(&node_id).copied().unwrap_or_else(|| {
-        if is_selected {
-            calculate_node_height(node, true)
-        } else {
-            NODE_HEIGHT
-        }
-    })
+fn get_node_height(
+    canvas: &CanvasState,
+    node: &ConversationNode,
+    node_id: usize,
+    is_selected: bool,
+) -> f32 {
+    canvas
+        .node_heights
+        .get(&node_id)
+        .copied()
+        .unwrap_or_else(|| {
+            if is_selected {
+                calculate_node_height(node, true)
+            } else {
+                NODE_HEIGHT
+            }
+        })
 }
 
 /// Recalculate input position using accurate cached heights
@@ -1973,199 +1893,12 @@ fn correct_input_position(canvas: &mut CanvasState, selected_id: Option<usize>) 
             return;
         }
         // Recalculate input y using parent position and accurate cached height
-        if let Some(&parent_pos) = canvas.node_positions.get(&parent_id) {
-            if let Some(&actual_height) = canvas.node_heights.get(&parent_id) {
-                // Input y = parent y + parent height + gap (same formula as layout, but with accurate height)
-                pos.y = parent_pos.y + actual_height + VERTICAL_GAP;
-                canvas.input_position = Some(pos);
-            }
-        }
-    }
-}
-
-/// Compute subtree widths, accounting for input node as virtual child of selected
-fn compute_subtree_widths_with_input(
-    tree: &ConversationTree,
-    node_id: usize,
-    widths: &mut std::collections::HashMap<usize, f32>,
-    selected_id: Option<usize>,
-    input_is_new_branch: bool,
-) -> f32 {
-    let node = match tree.nodes.get(&node_id) {
-        Some(n) => n,
-        None => return NODE_WIDTH,
-    };
-
-    let is_selected = selected_id == Some(node_id);
-    let num_children = node.children.len() + if is_selected { 1 } else { 0 }; // +1 for input
-
-    if num_children == 0 {
-        let width = NODE_WIDTH;
-        widths.insert(node_id, width);
-        return width;
-    }
-
-    let mut children_total: f32 = node.children.iter()
-        .map(|&cid| compute_subtree_widths_with_input(tree, cid, widths, selected_id, input_is_new_branch))
-        .sum();
-
-    // Add width for input node if this is the selected node
-    if is_selected {
-        children_total += NODE_WIDTH;
-    }
-
-    // Count branch boundaries between children (where consecutive children are in different branches)
-    let branch_boundaries = count_branch_boundaries(tree, &node.children);
-
-    let mut gaps = HORIZONTAL_GAP * (num_children.saturating_sub(1)) as f32;
-    // Add extra gap at each branch boundary
-    gaps += BRANCH_GAP * branch_boundaries as f32;
-    // Add extra gap before input if it's for a new branch (always offset, even for first fork)
-    if is_selected && input_is_new_branch {
-        gaps += BRANCH_GAP;
-    }
-
-    let total_width = children_total + gaps;
-    let width = total_width.max(NODE_WIDTH);
-    widths.insert(node_id, width);
-    width
-}
-
-/// Count the number of branch boundaries between consecutive children
-/// Looks at the full subtree of each child to detect if different branches are used
-fn count_branch_boundaries(tree: &ConversationTree, children: &[usize]) -> usize {
-    if children.len() < 2 {
-        return 0;
-    }
-
-    let mut boundaries = 0;
-    let mut prev_branches: std::collections::HashSet<usize> = std::collections::HashSet::new();
-
-    for &child_id in children {
-        // Get all branches used in this child's subtree
-        let mut child_branches = std::collections::HashSet::new();
-        collect_subtree_branches(tree, child_id, &mut child_branches);
-
-        // Check if this subtree uses any different branches than the previous subtree
-        if !prev_branches.is_empty() && !child_branches.is_empty() {
-            // If the branch sets are disjoint (no overlap), it's a boundary
-            let has_overlap = prev_branches.intersection(&child_branches).next().is_some();
-            if !has_overlap {
-                boundaries += 1;
-            }
-        }
-
-        prev_branches = child_branches;
-    }
-
-    boundaries
-}
-
-/// Collect all branch IDs used in a subtree (recursively)
-fn collect_subtree_branches(tree: &ConversationTree, node_id: usize, branches: &mut std::collections::HashSet<usize>) {
-    if let Some(node) = tree.nodes.get(&node_id) {
-        if let Some(branch) = node.branch {
-            branches.insert(branch);
-        }
-        for &child_id in &node.children {
-            collect_subtree_branches(tree, child_id, branches);
-        }
-    }
-}
-
-/// Assign positions including input node
-fn assign_positions_with_input(
-    tree: &ConversationTree,
-    node_id: usize,
-    center_x: f32,
-    y: f32,
-    widths: &std::collections::HashMap<usize, f32>,
-    canvas: &mut CanvasState,
-    selected_id: Option<usize>,
-    input_is_new_branch: bool,
-) {
-    let node = match tree.nodes.get(&node_id) {
-        Some(n) => n,
-        None => return,
-    };
-
-    // Check for user override
-    let pos = if let Some((ox, oy)) = node.position_override {
-        egui::Pos2::new(ox, oy)
-    } else {
-        egui::Pos2::new(center_x, y)
-    };
-
-    canvas.node_positions.insert(node_id, pos);
-
-    let is_selected = selected_id == Some(node_id);
-    let num_children = node.children.len() + if is_selected { 1 } else { 0 };
-
-    // Position children (and input node if selected)
-    if num_children > 0 {
-        let mut child_widths: Vec<f32> = node.children.iter()
-            .map(|&cid| widths.get(&cid).copied().unwrap_or(NODE_WIDTH))
-            .collect();
-
-        // Add input node width if selected
-        if is_selected {
-            child_widths.push(NODE_WIDTH);
-        }
-
-        // Count branch boundaries for total width calculation
-        let branch_boundaries = count_branch_boundaries(tree, &node.children);
-
-        let children_total: f32 = child_widths.iter().sum();
-        let mut gaps = HORIZONTAL_GAP * (num_children.saturating_sub(1)) as f32;
-        // Add extra gap at each branch boundary
-        gaps += BRANCH_GAP * branch_boundaries as f32;
-        // Add extra gap before input if it's for a new branch (always offset, even for first fork)
-        if is_selected && input_is_new_branch {
-            gaps += BRANCH_GAP;
-        }
-        let total_width = children_total + gaps;
-
-        let mut current_x = center_x - total_width / 2.0;
-        // Use calculated height for selected nodes (they expand to show full content)
-        let parent_height = calculate_node_height(node, is_selected);
-        let child_y = y + parent_height + VERTICAL_GAP;
-
-        // Track previous child's subtree branches to detect boundaries
-        let mut prev_branches: std::collections::HashSet<usize> = std::collections::HashSet::new();
-
-        // Position real children
-        for (i, &child_id) in node.children.iter().enumerate() {
-            // Get all branches in this child's subtree
-            let mut child_branches = std::collections::HashSet::new();
-            collect_subtree_branches(tree, child_id, &mut child_branches);
-
-            // Check if this subtree uses different branches than previous (disjoint sets)
-            if !prev_branches.is_empty() && !child_branches.is_empty() {
-                let has_overlap = prev_branches.intersection(&child_branches).next().is_some();
-                if !has_overlap {
-                    // Add extra gap at branch boundary
-                    current_x += BRANCH_GAP;
-                }
-            }
-
-            prev_branches = child_branches;
-
-            let child_width = child_widths[i];
-            let child_center_x = current_x + child_width / 2.0;
-            assign_positions_with_input(tree, child_id, child_center_x, child_y, widths, canvas, selected_id, input_is_new_branch);
-            current_x += child_width + HORIZONTAL_GAP;
-        }
-
-        // Position input node if this is selected
-        if is_selected {
-            // Add extra branch gap before input if it's a new branch (always offset)
-            if input_is_new_branch {
-                current_x += BRANCH_GAP;
-            }
-            let input_width = *child_widths.last().unwrap();
-            let input_center_x = current_x + input_width / 2.0;
-            canvas.input_position = Some(egui::Pos2::new(input_center_x, child_y));
-            canvas.input_parent_id = Some(node_id);
+        if let Some(&parent_pos) = canvas.node_positions.get(&parent_id)
+            && let Some(&actual_height) = canvas.node_heights.get(&parent_id)
+        {
+            // Input y = parent y + parent height + gap (same formula as layout, but with accurate height)
+            pos.y = parent_pos.y + actual_height + VERTICAL_GAP;
+            canvas.input_position = Some(pos);
         }
     }
 }
@@ -2190,10 +1923,7 @@ fn draw_connections(
                     screen_pos.y - NODE_HEIGHT * canvas.zoom / 2.0 + parent_height,
                 )
             } else {
-                egui::Pos2::new(
-                    screen_pos.x,
-                    screen_pos.y + parent_height / 2.0,
-                )
+                egui::Pos2::new(screen_pos.x, screen_pos.y + parent_height / 2.0)
             };
 
             for &child_id in &node.children {
@@ -2263,7 +1993,10 @@ fn draw_connections(
                             if drawing {
                                 let start = from_pos + unit * current;
                                 let end = from_pos + unit * next;
-                                painter.line_segment([start, end], egui::Stroke::new(1.5 * canvas.zoom, ref_color));
+                                painter.line_segment(
+                                    [start, end],
+                                    egui::Stroke::new(1.5 * canvas.zoom, ref_color),
+                                );
                             }
 
                             current = next;
@@ -2285,8 +2018,14 @@ fn draw_connections(
                             -arrow_dir.x * sin_a + arrow_dir.y * cos_a,
                         ) * arrow_size;
 
-                        painter.line_segment([to_pos, to_pos + arrow_left], egui::Stroke::new(1.5 * canvas.zoom, ref_color));
-                        painter.line_segment([to_pos, to_pos + arrow_right], egui::Stroke::new(1.5 * canvas.zoom, ref_color));
+                        painter.line_segment(
+                            [to_pos, to_pos + arrow_left],
+                            egui::Stroke::new(1.5 * canvas.zoom, ref_color),
+                        );
+                        painter.line_segment(
+                            [to_pos, to_pos + arrow_right],
+                            egui::Stroke::new(1.5 * canvas.zoom, ref_color),
+                        );
                     }
                 }
             }
@@ -2379,12 +2118,9 @@ fn extract_code_blocks(text: &str) -> Vec<CodeBlock> {
 }
 
 /// Generate a unique filename for an artifact
-fn generate_artifact_filename(
-    language: &str,
-    existing_files: &HashSet<String>,
-) -> String {
+fn generate_artifact_filename(language: &str, existing_files: &HashSet<String>) -> String {
     let ext = language_to_extension(language);
-    let base_name = if language.is_empty() { "code" } else { "code" };
+    let base_name = "code";
 
     // Try simple names first
     let simple_name = format!("{}.{}", base_name, ext);
@@ -2408,10 +2144,7 @@ fn generate_artifact_filename(
 }
 
 /// Get the artifacts subfolder for a conversation
-fn get_artifacts_subfolder(
-    conversations_folder: &PathBuf,
-    conversation_id: &str,
-) -> PathBuf {
+fn get_artifacts_subfolder(conversations_folder: &Path, conversation_id: &str) -> PathBuf {
     conversations_folder.join(conversation_id).join("artifacts")
 }
 
@@ -2421,8 +2154,7 @@ fn save_artifact(
     filename: &str,
     content: &str,
 ) -> Result<PathBuf, String> {
-    fs::create_dir_all(folder)
-        .map_err(|e| format!("Failed to create artifacts folder: {}", e))?;
+    fs::create_dir_all(folder).map_err(|e| format!("Failed to create artifacts folder: {}", e))?;
 
     let file_path = folder.join(filename);
     fs::write(&file_path, content)
@@ -2434,7 +2166,7 @@ fn save_artifact(
 /// Extract and save all code blocks from a message as artifacts
 fn extract_and_save_artifacts(
     text: &str,
-    conversations_folder: &PathBuf,
+    conversations_folder: &Path,
     conversation_id: &str,
 ) -> Vec<String> {
     let blocks = extract_code_blocks(text);
@@ -2477,27 +2209,34 @@ fn extract_and_save_artifacts(
 }
 
 /// Get node style based on author and selection state
-fn get_node_style(node: &ConversationNode, tree: &ConversationTree, is_selected: bool) -> (egui::Color32, egui::Stroke) {
+fn get_node_style(
+    node: &ConversationNode,
+    tree: &ConversationTree,
+    is_selected: bool,
+) -> (egui::Color32, egui::Stroke) {
     let bg_color = match &node.message.author {
         Author::Ai(model) => {
             let participant_id = Participant::ai_id(model);
             tree.get_participant(&participant_id)
-                .map(|p| egui::Color32::from_rgb(
-                    (p.color[0] as f32 * 0.4) as u8,
-                    (p.color[1] as f32 * 0.4) as u8,
-                    (p.color[2] as f32 * 0.5) as u8,
-                ))
+                .map(|p| {
+                    egui::Color32::from_rgb(
+                        (p.color[0] as f32 * 0.4) as u8,
+                        (p.color[1] as f32 * 0.4) as u8,
+                        (p.color[2] as f32 * 0.5) as u8,
+                    )
+                })
                 .unwrap_or_else(|| egui::Color32::from_rgb(35, 45, 55))
         }
-        Author::User => {
-            tree.get_participant(&Participant::LOCAL_USER_ID.to_string())
-                .map(|p| egui::Color32::from_rgb(
+        Author::User => tree
+            .get_participant(&Participant::LOCAL_USER_ID.to_string())
+            .map(|p| {
+                egui::Color32::from_rgb(
                     (p.color[0] as f32 * 0.3) as u8,
                     (p.color[1] as f32 * 0.3) as u8,
                     (p.color[2] as f32 * 0.35) as u8,
-                ))
-                .unwrap_or_else(|| egui::Color32::from_rgb(55, 45, 30))
-        }
+                )
+            })
+            .unwrap_or_else(|| egui::Color32::from_rgb(55, 45, 30)),
         Author::RemoteUser(_) => {
             // Green-ish for remote users
             egui::Color32::from_rgb(30, 50, 40)
@@ -2536,13 +2275,19 @@ fn draw_node(
     author_label_clicked: &mut Option<String>, // Returns model name when AI author label clicked (persona)
     brief_button_clicked: &mut Option<String>, // Returns model name when AI brief button clicked
     auto_respond_toggled: &mut Option<String>, // Returns model name when AI auto-respond button clicked
-    local_username: &str, // Username for local user display
+    local_username: &str,                      // Username for local user display
 ) {
-    let Some(node) = tree.nodes.get(&node_id) else { return };
+    let Some(node) = tree.nodes.get(&node_id) else {
+        return;
+    };
     let painter = ui.painter();
 
     let screen_pos = canvas.world_to_screen(world_pos);
-    let scaled_width = if is_selected { NODE_WIDTH * 1.5 } else { NODE_WIDTH } * canvas.zoom;
+    let scaled_width = if is_selected {
+        NODE_WIDTH * 1.5
+    } else {
+        NODE_WIDTH
+    } * canvas.zoom;
 
     // Use cached height from compute_node_heights (scales by zoom)
     let cached_height = get_node_height(canvas, node, node_id, is_selected);
@@ -2565,14 +2310,14 @@ fn draw_node(
     // For selected nodes, anchor at top-center instead of center
     let node_rect = if is_selected {
         egui::Rect::from_min_size(
-            egui::Pos2::new(screen_pos.x - scaled_width / 2.0, screen_pos.y - NODE_HEIGHT * canvas.zoom / 2.0),
+            egui::Pos2::new(
+                screen_pos.x - scaled_width / 2.0,
+                screen_pos.y - NODE_HEIGHT * canvas.zoom / 2.0,
+            ),
             egui::Vec2::new(scaled_width, scaled_height),
         )
     } else {
-        egui::Rect::from_center_size(
-            screen_pos,
-            egui::Vec2::new(scaled_width, scaled_height),
-        )
+        egui::Rect::from_center_size(screen_pos, egui::Vec2::new(scaled_width, scaled_height))
     };
 
     // Skip if not visible
@@ -2676,7 +2421,11 @@ fn draw_node(
             auto_respond_pos,
             egui::Vec2::new(button_size, button_size),
         ));
-        let auto_icon = if participant_auto_respond { "🔄" } else { "⏸" };
+        let auto_icon = if participant_auto_respond {
+            "🔄"
+        } else {
+            "⏸"
+        };
         let auto_color = if participant_auto_respond {
             egui::Color32::from_rgb(100, 200, 100) // Green when active
         } else {
@@ -2730,7 +2479,10 @@ fn draw_node(
         // For non-selected nodes, truncate and use width-constrained layout
         let available_width = scaled_width - 16.0 * canvas.zoom;
         let preview: String = if node.message.body.chars().count() > 120 {
-            format!("{}...", node.message.body.chars().take(120).collect::<String>())
+            format!(
+                "{}...",
+                node.message.body.chars().take(120).collect::<String>()
+            )
         } else {
             node.message.body.clone()
         };
@@ -2763,13 +2515,15 @@ fn draw_node(
 
     // Check if click is on a button (to avoid triggering node selection)
     let click_pos = ui.input(|i| i.pointer.interact_pos());
-    let click_on_button = click_pos.map(|pos| {
-        pos.distance(delete_button_pos) <= button_radius ||
-        pos.distance(branch_button_pos) <= button_radius ||
-        persona_rect.map(|r| r.contains(pos)).unwrap_or(false) ||
-        brief_btn_rect.map(|r| r.contains(pos)).unwrap_or(false) ||
-        auto_respond_rect.map(|r| r.contains(pos)).unwrap_or(false)
-    }).unwrap_or(false);
+    let click_on_button = click_pos
+        .map(|pos| {
+            pos.distance(delete_button_pos) <= button_radius
+                || pos.distance(branch_button_pos) <= button_radius
+                || persona_rect.map(|r| r.contains(pos)).unwrap_or(false)
+                || brief_btn_rect.map(|r| r.contains(pos)).unwrap_or(false)
+                || auto_respond_rect.map(|r| r.contains(pos)).unwrap_or(false)
+        })
+        .unwrap_or(false);
 
     // Check for any click (primary or with modifiers), but not on buttons
     let dominated_click = response.clicked_by(egui::PointerButton::Primary) && !click_on_button;
@@ -2801,10 +2555,8 @@ fn draw_node(
             node_rect.max.x - 14.0 * canvas.zoom,
             node_rect.min.y + 14.0 * canvas.zoom,
         );
-        let delete_button_rect = egui::Rect::from_center_size(
-            delete_button_pos,
-            egui::Vec2::splat(20.0 * canvas.zoom),
-        );
+        let delete_button_rect =
+            egui::Rect::from_center_size(delete_button_pos, egui::Vec2::splat(20.0 * canvas.zoom));
 
         let delete_response = ui.interact(
             delete_button_rect,
@@ -2836,10 +2588,8 @@ fn draw_node(
             node_rect.min.x + 14.0 * canvas.zoom,
             node_rect.min.y + 14.0 * canvas.zoom,
         );
-        let branch_button_rect = egui::Rect::from_center_size(
-            branch_button_pos,
-            egui::Vec2::splat(20.0 * canvas.zoom),
-        );
+        let branch_button_rect =
+            egui::Rect::from_center_size(branch_button_pos, egui::Vec2::splat(20.0 * canvas.zoom));
 
         let branch_response = ui.interact(
             branch_button_rect,
@@ -2863,11 +2613,12 @@ fn draw_node(
         );
 
         // Check for click on branch button - use direct position check as backup
-        let clicked_on_branch = branch_response.clicked() ||
-            (ui.input(|i| i.pointer.primary_clicked()) &&
-             ui.input(|i| i.pointer.interact_pos())
-                .map(|p| p.distance(branch_button_pos) <= button_radius)
-                .unwrap_or(false));
+        let clicked_on_branch = branch_response.clicked()
+            || (ui.input(|i| i.pointer.primary_clicked())
+                && ui
+                    .input(|i| i.pointer.interact_pos())
+                    .map(|p| p.distance(branch_button_pos) <= button_radius)
+                    .unwrap_or(false));
 
         if clicked_on_branch {
             *node_to_branch = Some(node_id);
@@ -2876,10 +2627,8 @@ fn draw_node(
 
     // Draw Stop button for streaming nodes
     if is_streaming {
-        let stop_button_pos = egui::Pos2::new(
-            node_rect.center().x,
-            node_rect.max.y - 16.0 * canvas.zoom,
-        );
+        let stop_button_pos =
+            egui::Pos2::new(node_rect.center().x, node_rect.max.y - 16.0 * canvas.zoom);
         let stop_button_rect = egui::Rect::from_center_size(
             stop_button_pos,
             egui::Vec2::new(50.0 * canvas.zoom, 22.0 * canvas.zoom),
@@ -2924,10 +2673,10 @@ fn draw_node(
             ui.id().with("persona_btn").with(node_id),
             egui::Sense::click(),
         );
-        if persona_response.clicked() {
-            if let Author::Ai(model) = &node.message.author {
-                *author_label_clicked = Some(model.clone());
-            }
+        if persona_response.clicked()
+            && let Author::Ai(model) = &node.message.author
+        {
+            *author_label_clicked = Some(model.clone());
         }
         persona_response.on_hover_text("Edit persona");
     }
@@ -2938,10 +2687,10 @@ fn draw_node(
             ui.id().with("brief_btn").with(node_id),
             egui::Sense::click(),
         );
-        if brief_response.clicked() {
-            if let Author::Ai(model) = &node.message.author {
-                *brief_button_clicked = Some(model.clone());
-            }
+        if brief_response.clicked()
+            && let Author::Ai(model) = &node.message.author
+        {
+            *brief_button_clicked = Some(model.clone());
         }
         brief_response.on_hover_text("Add briefing for next response");
     }
@@ -2952,10 +2701,10 @@ fn draw_node(
             ui.id().with("auto_respond_btn").with(node_id),
             egui::Sense::click(),
         );
-        if auto_response.clicked() {
-            if let Author::Ai(model) = &node.message.author {
-                *auto_respond_toggled = Some(model.clone());
-            }
+        if auto_response.clicked()
+            && let Author::Ai(model) = &node.message.author
+        {
+            *auto_respond_toggled = Some(model.clone());
         }
         let hover_text = if participant_auto_respond {
             "Disable auto-respond"
@@ -3007,10 +2756,8 @@ fn draw_input_bubble(
     // Increased height to accommodate participant dropdown
     let input_height = 90.0 * canvas.zoom;
 
-    let input_rect = egui::Rect::from_center_size(
-        screen_pos,
-        egui::Vec2::new(input_width, input_height),
-    );
+    let input_rect =
+        egui::Rect::from_center_size(screen_pos, egui::Vec2::new(input_width, input_height));
 
     // Draw connection line from parent to input (curved bezier like other connections)
     let parent_screen = canvas.world_to_screen(parent_world_pos);
@@ -3021,10 +2768,7 @@ fn draw_input_bubble(
         parent_screen.x,
         parent_screen.y - NODE_HEIGHT * canvas.zoom / 2.0 + parent_height,
     );
-    let input_top = egui::Pos2::new(
-        screen_pos.x,
-        screen_pos.y - input_height / 2.0,
-    );
+    let input_top = egui::Pos2::new(screen_pos.x, screen_pos.y - input_height / 2.0);
 
     let control_y = (parent_bottom.y + input_top.y) / 2.0;
     let control1 = egui::Pos2::new(parent_bottom.x, control_y);
@@ -3082,7 +2826,10 @@ fn draw_input_bubble(
 
     // Embed participant selector and text edit using Area
     egui::Area::new(ui.id().with("input_bubble"))
-        .fixed_pos(egui::Pos2::new(input_rect.left() + 8.0, input_rect.top() + 6.0))
+        .fixed_pos(egui::Pos2::new(
+            input_rect.left() + 8.0,
+            input_rect.top() + 6.0,
+        ))
         .show(ui.ctx(), |ui| {
             ui.set_max_width(input_width - 16.0);
 
@@ -3093,7 +2840,10 @@ fn draw_input_bubble(
                 .width(input_width - 20.0)
                 .show_ui(ui, |ui| {
                     // "You" option (user)
-                    if ui.selectable_label(selected_participant.is_none(), "You").clicked() {
+                    if ui
+                        .selectable_label(selected_participant.is_none(), "You")
+                        .clicked()
+                    {
                         *selected_participant = None;
                     }
                     ui.separator();
@@ -3115,7 +2865,8 @@ fn draw_input_bubble(
                             let participant_id = Participant::ai_id(model);
                             // Load current persona into buffer
                             if let Some(participant) = tree.get_participant(&participant_id) {
-                                *persona_buffer = participant.get_persona().unwrap_or("").to_string();
+                                *persona_buffer =
+                                    participant.get_persona().unwrap_or("").to_string();
                             }
                             *editing_persona = Some(participant_id);
                         }
@@ -3141,7 +2892,9 @@ fn draw_input_bubble(
             // Check for Cmd/Ctrl+Enter
             if response.response.has_focus() {
                 let modifiers = ui.input(|i| i.modifiers);
-                if ui.input(|i| i.key_pressed(egui::Key::Enter)) && (modifiers.command || modifiers.ctrl) {
+                if ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    && (modifiers.command || modifiers.ctrl)
+                {
                     *send_requested = true;
                 }
             }
@@ -3163,15 +2916,10 @@ fn draw_new_chat_input(
     let input_width = NODE_WIDTH;
     let input_height = 80.0;
 
-    let screen_pos = egui::Pos2::new(
-        canvas_rect.center().x,
-        canvas_rect.center().y,
-    );
+    let screen_pos = egui::Pos2::new(canvas_rect.center().x, canvas_rect.center().y);
 
-    let input_rect = egui::Rect::from_center_size(
-        screen_pos,
-        egui::Vec2::new(input_width, input_height),
-    );
+    let input_rect =
+        egui::Rect::from_center_size(screen_pos, egui::Vec2::new(input_width, input_height));
 
     // Draw input bubble background
     painter.add(egui::Shape::Rect(egui::epaint::RectShape::new(
@@ -3193,7 +2941,10 @@ fn draw_new_chat_input(
 
     // Embed text edit using Area
     egui::Area::new(ui.id().with("new_chat_input"))
-        .fixed_pos(egui::Pos2::new(input_rect.left() + 8.0, input_rect.top() + 8.0))
+        .fixed_pos(egui::Pos2::new(
+            input_rect.left() + 8.0,
+            input_rect.top() + 8.0,
+        ))
         .show(ui.ctx(), |ui| {
             ui.set_max_width(input_width - 16.0);
             let response = egui::TextEdit::multiline(input)
@@ -3205,7 +2956,9 @@ fn draw_new_chat_input(
             // Check for Cmd/Ctrl+Enter
             if response.response.has_focus() {
                 let modifiers = ui.input(|i| i.modifiers);
-                if ui.input(|i| i.key_pressed(egui::Key::Enter)) && (modifiers.command || modifiers.ctrl) {
+                if ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    && (modifiers.command || modifiers.ctrl)
+                {
                     *send_requested = true;
                 }
             }
@@ -3234,7 +2987,10 @@ fn canvas_mindmap_ui(
     };
 
     // Request continuous repaint when there's activity
-    if !channel.active_streams.is_empty() || canvas.layout_dirty || !chat.pending_auto_responses.is_empty() {
+    if !channel.active_streams.is_empty()
+        || canvas.layout_dirty
+        || !chat.pending_auto_responses.is_empty()
+    {
         ctx.request_repaint();
     }
 
@@ -3262,7 +3018,8 @@ fn canvas_mindmap_ui(
 
                 // Show conversation folder
                 if let Some(conv_id) = &chat.tree.conversation_id {
-                    let folder_path = get_artifacts_subfolder(&config.conversations_folder, conv_id);
+                    let folder_path =
+                        get_artifacts_subfolder(&config.conversations_folder, conv_id);
                     ui.horizontal(|ui| {
                         ui.label("Folder:");
                         if ui.link(folder_path.display().to_string()).clicked() {
@@ -3270,9 +3027,13 @@ fn canvas_mindmap_ui(
                             #[cfg(target_os = "macos")]
                             let _ = std::process::Command::new("open").arg(&folder_path).spawn();
                             #[cfg(target_os = "windows")]
-                            let _ = std::process::Command::new("explorer").arg(&folder_path).spawn();
+                            let _ = std::process::Command::new("explorer")
+                                .arg(&folder_path)
+                                .spawn();
                             #[cfg(target_os = "linux")]
-                            let _ = std::process::Command::new("xdg-open").arg(&folder_path).spawn();
+                            let _ = std::process::Command::new("xdg-open")
+                                .arg(&folder_path)
+                                .spawn();
                         }
                     });
                     ui.separator();
@@ -3295,31 +3056,57 @@ fn canvas_mindmap_ui(
                         for (node_id, filename) in &all_artifacts {
                             ui.horizontal(|ui| {
                                 // File type indicator based on extension
-                                let icon = if filename.ends_with(".rs") { "📄 rs" }
-                                    else if filename.ends_with(".py") { "📄 py" }
-                                    else if filename.ends_with(".js") { "📄 js" }
-                                    else if filename.ends_with(".ts") { "📄 ts" }
-                                    else if filename.ends_with(".c") { "📄 c" }
-                                    else if filename.ends_with(".cpp") || filename.ends_with(".cc") || filename.ends_with(".cxx") { "📄 cpp" }
-                                    else if filename.ends_with(".h") || filename.ends_with(".hpp") { "📄 h" }
-                                    else if filename.ends_with(".cs") { "📄 cs" }
-                                    else if filename.ends_with(".html") { "📄 html" }
-                                    else if filename.ends_with(".css") { "📄 css" }
-                                    else if filename.ends_with(".json") { "📄 json" }
-                                    else if filename.ends_with(".yaml") || filename.ends_with(".yml") { "📄 yaml" }
-                                    else if filename.ends_with(".toml") { "📄 toml" }
-                                    else if filename.ends_with(".sh") { "📄 sh" }
-                                    else if filename.ends_with(".md") { "📄 md" }
-                                    else { "📄" };
+                                let icon = if filename.ends_with(".rs") {
+                                    "📄 rs"
+                                } else if filename.ends_with(".py") {
+                                    "📄 py"
+                                } else if filename.ends_with(".js") {
+                                    "📄 js"
+                                } else if filename.ends_with(".ts") {
+                                    "📄 ts"
+                                } else if filename.ends_with(".c") {
+                                    "📄 c"
+                                } else if filename.ends_with(".cpp")
+                                    || filename.ends_with(".cc")
+                                    || filename.ends_with(".cxx")
+                                {
+                                    "📄 cpp"
+                                } else if filename.ends_with(".h") || filename.ends_with(".hpp") {
+                                    "📄 h"
+                                } else if filename.ends_with(".cs") {
+                                    "📄 cs"
+                                } else if filename.ends_with(".html") {
+                                    "📄 html"
+                                } else if filename.ends_with(".css") {
+                                    "📄 css"
+                                } else if filename.ends_with(".json") {
+                                    "📄 json"
+                                } else if filename.ends_with(".yaml") || filename.ends_with(".yml")
+                                {
+                                    "📄 yaml"
+                                } else if filename.ends_with(".toml") {
+                                    "📄 toml"
+                                } else if filename.ends_with(".sh") {
+                                    "📄 sh"
+                                } else if filename.ends_with(".md") {
+                                    "📄 md"
+                                } else {
+                                    "📄"
+                                };
 
                                 ui.label(icon);
 
                                 if ui.link(filename).clicked() {
                                     // Load artifact content for viewing
                                     if let Some(conv_id) = &chat.tree.conversation_id {
-                                        let file_path = get_artifacts_subfolder(&config.conversations_folder, conv_id).join(filename);
+                                        let file_path = get_artifacts_subfolder(
+                                            &config.conversations_folder,
+                                            conv_id,
+                                        )
+                                        .join(filename);
                                         if let Ok(content) = fs::read_to_string(&file_path) {
-                                            canvas.viewing_artifact = Some((filename.clone(), content));
+                                            canvas.viewing_artifact =
+                                                Some((filename.clone(), content));
                                         }
                                     }
                                 }
@@ -3349,7 +3136,7 @@ fn canvas_mindmap_ui(
                                 egui::TextEdit::multiline(&mut content.as_str())
                                     .font(egui::TextStyle::Monospace)
                                     .desired_width(f32::INFINITY)
-                                    .interactive(false)
+                                    .interactive(false),
                             );
                         });
                 }
@@ -3375,7 +3162,10 @@ fn canvas_mindmap_ui(
             if ui.button("💾 Save").clicked() {
                 match save_conversation(&chat.tree, &config.conversations_folder) {
                     Ok((json_path, md_path)) => {
-                        println!("Saved to:\n  JSON: {:?}\n  Markdown: {:?}", json_path, md_path);
+                        println!(
+                            "Saved to:\n  JSON: {:?}\n  Markdown: {:?}",
+                            json_path, md_path
+                        );
                     }
                     Err(e) => {
                         eprintln!("Failed to save: {}", e);
@@ -3391,7 +3181,11 @@ fn canvas_mindmap_ui(
             }
 
             // Artifacts panel toggle
-            let button_text = if canvas.artifacts_panel_open { "📁 Hide" } else { "📁 Artifacts" };
+            let button_text = if canvas.artifacts_panel_open {
+                "📁 Hide"
+            } else {
+                "📁 Artifacts"
+            };
             if ui.button(button_text).clicked() {
                 canvas.artifacts_panel_open = !canvas.artifacts_panel_open;
                 if !canvas.artifacts_panel_open {
@@ -3404,19 +3198,20 @@ fn canvas_mindmap_ui(
             // Network connection status / connect button
             if let Some(server) = &network_state.connected_to {
                 // Show connected status
-                ui.colored_label(egui::Color32::from_rgb(100, 200, 100), format!("🟢 {}", server));
+                ui.colored_label(
+                    egui::Color32::from_rgb(100, 200, 100),
+                    format!("🟢 {}", server),
+                );
                 // Disconnect button
                 if ui.button("🔌 Disconnect").clicked() {
                     chat.pending_disconnect = true;
                 }
-            } else {
-                if ui.button("🔗 Connect").clicked() {
-                    // Prefill name buffer with config username
-                    if chat.connect_name_buffer.is_empty() {
-                        chat.connect_name_buffer = config.username.clone();
-                    }
-                    chat.show_connect_dialog = true;
+            } else if ui.button("🔗 Connect").clicked() {
+                // Prefill name buffer with config username
+                if chat.connect_name_buffer.is_empty() {
+                    chat.connect_name_buffer = config.username.clone();
                 }
+                chat.show_connect_dialog = true;
             }
         });
 
@@ -3437,10 +3232,12 @@ fn canvas_mindmap_ui(
                 let button = if is_active {
                     egui::Button::new(egui::RichText::new(&branch_label).strong())
                         .fill(egui::Color32::from_rgb(80, 120, 80))
-                        .stroke(egui::Stroke::new(2.0, egui::Color32::from_rgb(120, 180, 120)))
+                        .stroke(egui::Stroke::new(
+                            2.0,
+                            egui::Color32::from_rgb(120, 180, 120),
+                        ))
                 } else {
-                    egui::Button::new(&branch_label)
-                        .fill(egui::Color32::from_rgb(50, 60, 50))
+                    egui::Button::new(&branch_label).fill(egui::Color32::from_rgb(50, 60, 50))
                 };
 
                 if ui.add(button).clicked() && !is_active {
@@ -3449,28 +3246,34 @@ fn canvas_mindmap_ui(
             }
 
             // Add fork button to create new branch from current node
-            if ui.button("🔀").on_hover_text("Fork new branch from current node").clicked() {
-                if let Some(current_node) = chat.tree.ai_response_target.or(chat.tree.view_path.last().copied()) {
-                    let new_branch_id = chat.tree.fork_branch(current_node, None);
-                    chat.tree.set_active_branch(new_branch_id);
-                    // Set selection to the fork node and recompute layout
-                    chat.tree.ai_response_target = Some(current_node);
-                    chat.tree.view_position = Some(current_node);
-                    canvas.input_position_override = None;
-                    compute_tree_layout(&chat.tree, &mut canvas, Some(current_node));
-                    ui.ctx().request_repaint();
-                }
+            if ui
+                .button("🔀")
+                .on_hover_text("Fork new branch from current node")
+                .clicked()
+                && let Some(current_node) =
+                    chat.tree
+                        .ai_response_target
+                        .or(chat.tree.view_path.last().copied())
+            {
+                let new_branch_id = chat.tree.fork_branch(current_node, None);
+                chat.tree.set_active_branch(new_branch_id);
+                // Set selection to the fork node and recompute layout
+                chat.tree.ai_response_target = Some(current_node);
+                chat.tree.view_position = Some(current_node);
+                canvas.input_position_override = None;
+                compute_tree_layout(&chat.tree, &mut canvas, Some(current_node));
+                ui.ctx().request_repaint();
             }
 
             if let Some(id) = branch_to_activate {
                 chat.tree.set_active_branch(id);
                 // Optionally navigate to the branch's fork point
-                if let Some(branch) = chat.tree.get_branch(id) {
-                    if let Some(fork_node) = branch.fork_node {
-                        chat.tree.view_path = chat.tree.get_path_ids_to(Some(fork_node));
-                        chat.tree.view_position = Some(fork_node);
-                        canvas.needs_initial_center = true;
-                    }
+                if let Some(branch) = chat.tree.get_branch(id)
+                    && let Some(fork_node) = branch.fork_node
+                {
+                    chat.tree.view_path = chat.tree.get_path_ids_to(Some(fork_node));
+                    chat.tree.view_position = Some(fork_node);
+                    canvas.needs_initial_center = true;
                 }
             }
         });
@@ -3484,22 +3287,23 @@ fn canvas_mindmap_ui(
             ui.label("Participants:");
 
             // Collect local AI participants from branch
-            let mut local_ai_models: Vec<(ParticipantId, String, String, bool, [u8; 3])> = Vec::new(); // (id, display_name, persona, auto_respond, color)
+            let mut local_ai_models: Vec<(ParticipantId, String, String, bool, [u8; 3])> =
+                Vec::new(); // (id, display_name, persona, auto_respond, color)
 
-            if let Some(branch_id) = chat.tree.active_branch {
-                if let Some(branch) = chat.tree.get_branch(branch_id) {
-                    for participant_id in &branch.participants {
-                        if let Some(participant) = chat.tree.get_participant(participant_id) {
-                            if let ParticipantKind::AI { .. } = &participant.kind {
-                                local_ai_models.push((
-                                    participant_id.clone(),
-                                    participant.display_name.clone(),
-                                    participant.get_persona().unwrap_or("").to_string(),
-                                    participant.get_auto_respond(),
-                                    participant.color,
-                                ));
-                            }
-                        }
+            if let Some(branch_id) = chat.tree.active_branch
+                && let Some(branch) = chat.tree.get_branch(branch_id)
+            {
+                for participant_id in &branch.participants {
+                    if let Some(participant) = chat.tree.get_participant(participant_id)
+                        && let ParticipantKind::AI { .. } = &participant.kind
+                    {
+                        local_ai_models.push((
+                            participant_id.clone(),
+                            participant.display_name.clone(),
+                            participant.get_persona().unwrap_or("").to_string(),
+                            participant.get_auto_respond(),
+                            participant.color,
+                        ));
                     }
                 }
             }
@@ -3508,7 +3312,9 @@ fn canvas_mindmap_ui(
             let mut auto_respond_changes: Vec<(ParticipantId, bool)> = Vec::new();
 
             // Display local AI models as individual chips with full controls
-            for (pid, display_name, current_persona, current_auto_respond, color) in &local_ai_models {
+            for (pid, display_name, current_persona, current_auto_respond, color) in
+                &local_ai_models
+            {
                 let chip_color = egui::Color32::from_rgb(color[0], color[1], color[2]);
                 let pid_clone = pid.clone();
                 let pid_clone2 = pid.clone();
@@ -3524,7 +3330,8 @@ fn canvas_mindmap_ui(
                         ui.horizontal(|ui| {
                             // Auto-respond checkbox
                             let mut auto_respond = *current_auto_respond;
-                            if ui.checkbox(&mut auto_respond, "")
+                            if ui
+                                .checkbox(&mut auto_respond, "")
                                 .on_hover_text("Auto-respond to messages")
                                 .changed()
                             {
@@ -3536,13 +3343,14 @@ fn canvas_mindmap_ui(
                                 egui::Label::new(
                                     egui::RichText::new(display_name)
                                         .small()
-                                        .color(egui::Color32::WHITE)
+                                        .color(egui::Color32::WHITE),
                                 )
-                                .wrap_mode(egui::TextWrapMode::Extend)
+                                .wrap_mode(egui::TextWrapMode::Extend),
                             );
 
                             // Persona button
-                            if ui.small_button("📝")
+                            if ui
+                                .small_button("📝")
                                 .on_hover_text("Edit persona")
                                 .clicked()
                             {
@@ -3551,7 +3359,8 @@ fn canvas_mindmap_ui(
                             }
 
                             // Brief button
-                            if ui.small_button("💬")
+                            if ui
+                                .small_button("💬")
                                 .on_hover_text("Add briefing for next response")
                                 .clicked()
                             {
@@ -3566,7 +3375,8 @@ fn canvas_mindmap_ui(
                             }
 
                             // Remove button
-                            if ui.small_button("×")
+                            if ui
+                                .small_button("×")
                                 .on_hover_text("Remove from branch")
                                 .clicked()
                             {
@@ -3586,14 +3396,13 @@ fn canvas_mindmap_ui(
 
             // Show auto-add indicator when offline with no AI participants
             if local_ai_models.is_empty() && !is_online {
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(format!("🤖 {} (auto)", &config.model))
-                            .small()
-                            .italics()
-                            .color(egui::Color32::GRAY)
-                    )
-                ).on_hover_text("This AI will respond automatically when you send a message");
+                ui.add(egui::Label::new(
+                    egui::RichText::new(format!("🤖 {} (auto)", &config.model))
+                        .small()
+                        .italics()
+                        .color(egui::Color32::GRAY),
+                ))
+                .on_hover_text("This AI will respond automatically when you send a message");
             }
 
             // Display remote users with their AI models in a dropdown
@@ -3602,7 +3411,8 @@ fn canvas_mindmap_ui(
                     continue; // Skip offline users
                 }
 
-                let ai_models = network_state.remote_user_ai_models
+                let ai_models = network_state
+                    .remote_user_ai_models
                     .get(&user_id)
                     .cloned()
                     .unwrap_or_default();
@@ -3620,9 +3430,9 @@ fn canvas_mindmap_ui(
                                 egui::Label::new(
                                     egui::RichText::new(&display_name)
                                         .small()
-                                        .color(egui::Color32::WHITE)
+                                        .color(egui::Color32::WHITE),
                                 )
-                                .wrap_mode(egui::TextWrapMode::Extend)
+                                .wrap_mode(egui::TextWrapMode::Extend),
                             );
                         })
                         .response
@@ -3653,7 +3463,8 @@ fn canvas_mindmap_ui(
                     // Get current branch participants to filter out already added models
                     let current_participants: std::collections::HashSet<String> =
                         if let Some(branch_id) = chat.tree.active_branch {
-                            chat.tree.get_branch(branch_id)
+                            chat.tree
+                                .get_branch(branch_id)
                                 .map(|b| b.participants.iter().cloned().collect())
                                 .unwrap_or_default()
                         } else {
@@ -3687,32 +3498,32 @@ fn canvas_mindmap_ui(
         });
 
         // Apply participant changes
-        if let Some(pid) = participant_to_remove {
-            if let Some(branch_id) = chat.tree.active_branch {
-                if let Some(branch) = chat.tree.get_branch_mut(branch_id) {
-                    branch.participants.retain(|p| p != &pid);
-                }
-            }
+        if let Some(pid) = participant_to_remove
+            && let Some(branch_id) = chat.tree.active_branch
+            && let Some(branch) = chat.tree.get_branch_mut(branch_id)
+        {
+            branch.participants.retain(|p| p != &pid);
         }
 
         if let Some(model) = model_to_add {
             let ai_id = Participant::ai_id(&model);
             chat.tree.ensure_participant(Participant::ai(&model));
-            if let Some(branch_id) = chat.tree.active_branch {
-                if let Some(branch) = chat.tree.get_branch_mut(branch_id) {
-                    if !branch.participants.contains(&ai_id) {
-                        branch.participants.push(ai_id);
-                    }
-                }
+            if let Some(branch_id) = chat.tree.active_branch
+                && let Some(branch) = chat.tree.get_branch_mut(branch_id)
+                && !branch.participants.contains(&ai_id)
+            {
+                branch.participants.push(ai_id);
             }
 
             // Announce to network if connected
             if let Some(ref net_channel) = network_channel {
-                let _ = net_channel.outgoing_tx.send(NetworkMessage::ParticipantAdded {
-                    user_id: network_state.local_user_id.clone(),
-                    display_name: network_state.local_display_name.clone(),
-                    ai_model: model,
-                });
+                let _ = net_channel
+                    .outgoing_tx
+                    .send(NetworkMessage::ParticipantAdded {
+                        user_id: network_state.local_user_id.clone(),
+                        display_name: network_state.local_display_name.clone(),
+                        ai_model: model,
+                    });
             }
         }
     });
@@ -3730,24 +3541,27 @@ fn canvas_mindmap_ui(
             let canvas_size_valid = canvas_rect.width() < 2000.0 && canvas_rect.height() < 2000.0;
             if !canvas.node_positions.is_empty() && canvas_size_valid {
                 let target_id = chat.tree.ai_response_target.or(chat.tree.root);
-                if let Some(id) = target_id {
-                    if let Some(&pos) = canvas.node_positions.get(&id) {
-                        // Get node height to center on the middle of the node
-                        let node_height = chat.tree.nodes.get(&id)
-                            .map(|n| calculate_node_height(n, chat.tree.ai_response_target == Some(id)))
-                            .unwrap_or(NODE_HEIGHT);
+                if let Some(id) = target_id
+                    && let Some(&pos) = canvas.node_positions.get(&id)
+                {
+                    // Get node height to center on the middle of the node
+                    let node_height = chat
+                        .tree
+                        .nodes
+                        .get(&id)
+                        .map(|n| calculate_node_height(n, chat.tree.ai_response_target == Some(id)))
+                        .unwrap_or(NODE_HEIGHT);
 
-                        // Center on middle of node, not top
-                        let center_pos = egui::Pos2::new(pos.x, pos.y + node_height / 2.0);
+                    // Center on middle of node, not top
+                    let center_pos = egui::Pos2::new(pos.x, pos.y + node_height / 2.0);
 
-                        // If node is very tall, zoom out to fit it
-                        let available_height = canvas_rect.height() * 0.8; // Leave some margin
-                        if node_height > available_height {
-                            canvas.zoom = available_height / node_height;
-                        }
-
-                        canvas.center_on(center_pos, canvas_rect.center());
+                    // If node is very tall, zoom out to fit it
+                    let available_height = canvas_rect.height() * 0.8; // Leave some margin
+                    if node_height > available_height {
+                        canvas.zoom = available_height / node_height;
                     }
+
+                    canvas.center_on(center_pos, canvas_rect.center());
                 }
                 canvas.needs_initial_center = false;
             }
@@ -3774,7 +3588,9 @@ fn canvas_mindmap_ui(
         let mut node_dragged: Option<(usize, egui::Vec2)> = None;
 
         // Collect positions to iterate (avoid borrow issues)
-        let positions: Vec<(usize, egui::Pos2)> = canvas.node_positions.iter()
+        let positions: Vec<(usize, egui::Pos2)> = canvas
+            .node_positions
+            .iter()
             .map(|(&id, &pos)| (id, pos))
             .collect();
 
@@ -3791,7 +3607,8 @@ fn canvas_mindmap_ui(
 
             // Draw pending reference connectors (from input bubble to referenced nodes)
             if !chat.pending_references.is_empty() {
-                let input_world_pos = canvas.input_position_override
+                let input_world_pos = canvas
+                    .input_position_override
                     .or(canvas.input_position)
                     .unwrap_or(egui::Pos2::ZERO);
                 let from_screen = canvas.world_to_screen(input_world_pos);
@@ -3819,7 +3636,10 @@ fn canvas_mindmap_ui(
                                 if drawing {
                                     let start = from_screen + unit * current;
                                     let end = from_screen + unit * next;
-                                    painter.line_segment([start, end], egui::Stroke::new(2.0 * canvas.zoom, ref_color));
+                                    painter.line_segment(
+                                        [start, end],
+                                        egui::Stroke::new(2.0 * canvas.zoom, ref_color),
+                                    );
                                 }
 
                                 current = next;
@@ -3841,8 +3661,14 @@ fn canvas_mindmap_ui(
                                 -arrow_dir.x * sin_a + arrow_dir.y * cos_a,
                             ) * arrow_size;
 
-                            painter.line_segment([to_screen, to_screen + arrow_left], egui::Stroke::new(2.0 * canvas.zoom, ref_color));
-                            painter.line_segment([to_screen, to_screen + arrow_right], egui::Stroke::new(2.0 * canvas.zoom, ref_color));
+                            painter.line_segment(
+                                [to_screen, to_screen + arrow_left],
+                                egui::Stroke::new(2.0 * canvas.zoom, ref_color),
+                            );
+                            painter.line_segment(
+                                [to_screen, to_screen + arrow_right],
+                                egui::Stroke::new(2.0 * canvas.zoom, ref_color),
+                            );
                         }
                     }
                 }
@@ -3877,7 +3703,11 @@ fn canvas_mindmap_ui(
                 &mut brief_button_clicked,
                 &mut auto_respond_toggled,
                 // Use connected display name if online, otherwise config username
-                if network_state.connected_to.is_some() { &network_state.local_display_name } else { &config.username },
+                if network_state.connected_to.is_some() {
+                    &network_state.local_display_name
+                } else {
+                    &config.username
+                },
             );
         }
 
@@ -3931,9 +3761,8 @@ fn canvas_mindmap_ui(
             canvas.input_position_override = None;
             // Recompute layout immediately to show input in correct position
             // Don't show input on nodes that are currently streaming
-            let new_input_target = Some(clicked_id).filter(|&id| {
-                !channel.active_streams.contains_key(&id)
-            });
+            let new_input_target =
+                Some(clicked_id).filter(|&id| !channel.active_streams.contains_key(&id));
             compute_tree_layout(&chat.tree, &mut canvas, new_input_target);
             ui.ctx().request_repaint();
         }
@@ -3953,7 +3782,11 @@ fn canvas_mindmap_ui(
         // Handle shift+click for toggling reference
         if let Some(ref_node_id) = node_shift_clicked {
             // Toggle: remove if present, add if not
-            if let Some(pos) = chat.pending_references.iter().position(|&id| id == ref_node_id) {
+            if let Some(pos) = chat
+                .pending_references
+                .iter()
+                .position(|&id| id == ref_node_id)
+            {
                 chat.pending_references.remove(pos);
             } else {
                 chat.pending_references.push(ref_node_id);
@@ -3966,12 +3799,15 @@ fn canvas_mindmap_ui(
         let mut input_drag_delta: Option<egui::Vec2> = None;
         if canvas.input_position.is_some() {
             // Use cached height from compute_node_heights (parent is always selected)
-            let parent_height = canvas.input_parent_id
+            let parent_height = canvas
+                .input_parent_id
                 .and_then(|id| canvas.node_heights.get(&id).copied())
                 .unwrap_or(NODE_HEIGHT);
 
             // Check if this input is for a new branch (visual feedback for "+" button)
-            let is_new_branch = if let (Some(parent_id), Some(active_branch)) = (canvas.input_parent_id, chat.tree.active_branch) {
+            let is_new_branch = if let (Some(parent_id), Some(active_branch)) =
+                (canvas.input_parent_id, chat.tree.active_branch)
+            {
                 if let Some(node) = chat.tree.nodes.get(&parent_id) {
                     // New branch if the parent node is in a different branch than active
                     let node_branch = node.branch.unwrap_or(0);
@@ -4009,7 +3845,8 @@ fn canvas_mindmap_ui(
 
             // Draw pending references indicator
             if !pending_references.is_empty() {
-                let input_world_pos = canvas.input_position_override
+                let input_world_pos = canvas
+                    .input_position_override
                     .or(canvas.input_position)
                     .unwrap_or(egui::Pos2::ZERO);
                 let input_screen_pos = canvas.world_to_screen(input_world_pos);
@@ -4020,7 +3857,11 @@ fn canvas_mindmap_ui(
 
                 let painter = ui.painter();
                 let ref_count = pending_references.len();
-                let text = format!("📎 {} ref{}", ref_count, if ref_count > 1 { "s" } else { "" });
+                let text = format!(
+                    "📎 {} ref{}",
+                    ref_count,
+                    if ref_count > 1 { "s" } else { "" }
+                );
 
                 // Draw background pill
                 let text_galley = painter.layout_no_wrap(
@@ -4056,24 +3897,17 @@ fn canvas_mindmap_ui(
             }
         } else if chat.tree.root.is_none() {
             // New chat - show centered input bubble
-            draw_new_chat_input(
-                ui,
-                canvas_rect,
-                &mut chat.input,
-                &mut send_requested,
-            );
+            draw_new_chat_input(ui, canvas_rect, &mut chat.input, &mut send_requested);
         }
 
         // Handle input bubble drag
         if let Some(delta) = input_drag_delta {
             canvas.dragging_input = true;
-            let world_delta = egui::Vec2::new(
-                delta.x / canvas.zoom,
-                delta.y / canvas.zoom,
-            );
+            let world_delta = egui::Vec2::new(delta.x / canvas.zoom, delta.y / canvas.zoom);
 
             // Get current position (override or computed)
-            let current_pos = canvas.input_position_override
+            let current_pos = canvas
+                .input_position_override
                 .or(canvas.input_position)
                 .unwrap_or(egui::Pos2::ZERO);
 
@@ -4085,13 +3919,10 @@ fn canvas_mindmap_ui(
         // Handle node drag
         if let Some((dragged_id, delta)) = node_dragged {
             canvas.dragging_node = Some(dragged_id);
-            let world_delta = egui::Vec2::new(
-                delta.x / canvas.zoom,
-                delta.y / canvas.zoom,
-            );
+            let world_delta = egui::Vec2::new(delta.x / canvas.zoom, delta.y / canvas.zoom);
 
             if let Some(pos) = canvas.node_positions.get_mut(&dragged_id) {
-                *pos = *pos + world_delta;
+                *pos += world_delta;
 
                 // Store the override in the tree
                 if let Some(node) = chat.tree.nodes.get_mut(&dragged_id) {
@@ -4115,7 +3946,11 @@ fn canvas_mindmap_ui(
                     }
 
                     // Collect descendants to delete
-                    fn collect_descendants(tree: &ConversationTree, node_id: usize, descendants: &mut Vec<usize>) {
+                    fn collect_descendants(
+                        tree: &ConversationTree,
+                        node_id: usize,
+                        descendants: &mut Vec<usize>,
+                    ) {
                         descendants.push(node_id);
                         if let Some(node) = tree.nodes.get(&node_id) {
                             for &child_id in &node.children {
@@ -4134,7 +3969,8 @@ fn canvas_mindmap_ui(
                         canvas.node_positions.remove(id);
                     }
 
-                    chat.tree.repair_after_deletions(&deleted_set, Some(parent_id));
+                    chat.tree
+                        .repair_after_deletions(&deleted_set, Some(parent_id));
                     canvas.layout_dirty = true;
                 } else {
                     // Deleting root - clear everything
@@ -4149,30 +3985,26 @@ fn canvas_mindmap_ui(
         }
 
         // Handle keyboard navigation
-        if nav.up {
-            if let Some(current) = chat.tree.ai_response_target {
-                if let Some(node) = chat.tree.nodes.get(&current) {
-                    if let Some(parent_id) = node.parent {
-                        chat.tree.ai_response_target = Some(parent_id);
-                        // Center on new selection
-                        if let Some(&pos) = canvas.node_positions.get(&parent_id) {
-                            canvas.center_on(pos, canvas_rect.center());
-                        }
-                    }
-                }
+        if nav.up
+            && let Some(current) = chat.tree.ai_response_target
+            && let Some(node) = chat.tree.nodes.get(&current)
+            && let Some(parent_id) = node.parent
+        {
+            chat.tree.ai_response_target = Some(parent_id);
+            // Center on new selection
+            if let Some(&pos) = canvas.node_positions.get(&parent_id) {
+                canvas.center_on(pos, canvas_rect.center());
             }
         }
 
-        if nav.down {
-            if let Some(current) = chat.tree.ai_response_target {
-                if let Some(node) = chat.tree.nodes.get(&current) {
-                    if let Some(&first_child) = node.children.first() {
-                        chat.tree.ai_response_target = Some(first_child);
-                        if let Some(&pos) = canvas.node_positions.get(&first_child) {
-                            canvas.center_on(pos, canvas_rect.center());
-                        }
-                    }
-                }
+        if nav.down
+            && let Some(current) = chat.tree.ai_response_target
+            && let Some(node) = chat.tree.nodes.get(&current)
+            && let Some(&first_child) = node.children.first()
+        {
+            chat.tree.ai_response_target = Some(first_child);
+            if let Some(&pos) = canvas.node_positions.get(&first_child) {
+                canvas.center_on(pos, canvas_rect.center());
             }
         }
 
@@ -4187,16 +4019,18 @@ fn canvas_mindmap_ui(
                 let parent_node = chat.tree.ai_response_target;
 
                 // Create AI "thinking" node directly (no user node)
-                let ai_node_id = chat.tree.add_message(parent_node, ChatMessage::new_ai("...thinking...".to_string(), ai_model.clone()));
+                let ai_node_id = chat.tree.add_message(
+                    parent_node,
+                    ChatMessage::new_ai("...thinking...".to_string(), ai_model.clone()),
+                );
 
                 // Add AI participant to active branch
                 let ai_participant_id = Participant::ai_id(&ai_model);
-                if let Some(branch_id) = chat.tree.active_branch {
-                    if let Some(branch) = chat.tree.get_branch_mut(branch_id) {
-                        if !branch.participants.contains(&ai_participant_id) {
-                            branch.participants.push(ai_participant_id.clone());
-                        }
-                    }
+                if let Some(branch_id) = chat.tree.active_branch
+                    && let Some(branch) = chat.tree.get_branch_mut(branch_id)
+                    && !branch.participants.contains(&ai_participant_id)
+                {
+                    branch.participants.push(ai_participant_id.clone());
                 }
                 chat.tree.ensure_participant(Participant::ai(&ai_model));
 
@@ -4207,7 +4041,8 @@ fn canvas_mindmap_ui(
                 // Recompute layout to include new node and center on AI node
                 compute_tree_layout(&chat.tree, &mut canvas, None);
                 if let Some(&ai_pos) = canvas.node_positions.get(&ai_node_id) {
-                    let bottom_center = egui::Pos2::new(canvas_rect.center().x, canvas_rect.max.y - 150.0);
+                    let bottom_center =
+                        egui::Pos2::new(canvas_rect.center().x, canvas_rect.max.y - 150.0);
                     canvas.center_on(ai_pos, bottom_center);
                 }
 
@@ -4223,7 +4058,10 @@ fn canvas_mindmap_ui(
 
                 // Build participants info for multi-participant context
                 let participants_info: Option<String> = if chat.tree.participants.len() > 1 {
-                    let names: Vec<String> = chat.tree.participants.values()
+                    let names: Vec<String> = chat
+                        .tree
+                        .participants
+                        .values()
                         .map(|p| format!("- {}", p.display_name))
                         .collect();
                     Some(names.join("\n"))
@@ -4233,7 +4071,9 @@ fn canvas_mindmap_ui(
 
                 // Look up persona from AI participant
                 let ai_participant_id = Participant::ai_id(&ai_model);
-                let persona: Option<String> = chat.tree.get_participant(&ai_participant_id)
+                let persona: Option<String> = chat
+                    .tree
+                    .get_participant(&ai_participant_id)
                     .and_then(|p| p.get_persona().map(|s| s.to_string()));
 
                 // Use input text as briefing (one-off instruction for this response)
@@ -4244,21 +4084,42 @@ fn canvas_mindmap_ui(
                 };
 
                 // Store brief in the AI node
-                if brief.is_some() {
-                    if let Some(ai_node) = chat.tree.nodes.get_mut(&ai_node_id) {
-                        ai_node.brief = brief.clone();
-                    }
+                if brief.is_some()
+                    && let Some(ai_node) = chat.tree.nodes.get_mut(&ai_node_id)
+                {
+                    ai_node.brief = brief.clone();
                 }
 
                 let task = rt.0.spawn(async move {
                     let result = if is_claude_model(&model) {
                         if let Some(api_key) = claude_api_key {
-                            send_to_claude(&history, &model, &api_key, ai_node_id, &reply_sender, persona.as_deref(), brief.as_deref(), &local_username, participants_info.as_deref()).await
+                            send_to_claude(
+                                &history,
+                                &model,
+                                &api_key,
+                                ai_node_id,
+                                &reply_sender,
+                                persona.as_deref(),
+                                brief.as_deref(),
+                                &local_username,
+                                participants_info.as_deref(),
+                            )
+                            .await
                         } else {
                             Err("Claude API key not configured".into())
                         }
                     } else {
-                        send_to_ollama(&history, &model, ai_node_id, &reply_sender, persona.as_deref(), brief.as_deref(), &local_username, participants_info.as_deref()).await
+                        send_to_ollama(
+                            &history,
+                            &model,
+                            ai_node_id,
+                            &reply_sender,
+                            persona.as_deref(),
+                            brief.as_deref(),
+                            &local_username,
+                            participants_info.as_deref(),
+                        )
+                        .await
                     };
 
                     if let Err(e) = result {
@@ -4270,10 +4131,13 @@ fn canvas_mindmap_ui(
                 });
 
                 // Track this stream
-                channel.active_streams.insert(ai_node_id, ActiveStream {
-                    origin_node: parent_node.unwrap_or(ai_node_id),
-                    task_handle: task.abort_handle(),
-                });
+                channel.active_streams.insert(
+                    ai_node_id,
+                    ActiveStream {
+                        origin_node: parent_node.unwrap_or(ai_node_id),
+                        task_handle: task.abort_handle(),
+                    },
+                );
                 chat.input.clear();
                 chat.input_participant = None; // Reset to user mode after send
             } else if !user_msg.is_empty() {
@@ -4281,18 +4145,27 @@ fn canvas_mindmap_ui(
                 let parent_for_user = chat.tree.ai_response_target;
                 // Take pending references and clear them
                 let refs = std::mem::take(&mut chat.pending_references);
-                let user_node_id = chat.tree.add_message_with_refs(parent_for_user, ChatMessage::new_user(user_msg.clone()), refs);
+                let user_node_id = chat.tree.add_message_with_refs(
+                    parent_for_user,
+                    ChatMessage::new_user(user_msg.clone()),
+                    refs,
+                );
 
                 // Broadcast to network if connected
                 if let Some(ref net_channel) = network_channel {
                     let global_id = GlobalNodeId::new("local_user");
 
                     // Get parent's global ID if it exists
-                    let parent_global = parent_for_user.and_then(|pid| network_state.local_to_global.get(&pid).cloned());
+                    let parent_global = parent_for_user
+                        .and_then(|pid| network_state.local_to_global.get(&pid).cloned());
 
                     // Store the global ID mapping
-                    network_state.global_to_local.insert(global_id.clone(), user_node_id);
-                    network_state.local_to_global.insert(user_node_id, global_id.clone());
+                    network_state
+                        .global_to_local
+                        .insert(global_id.clone(), user_node_id);
+                    network_state
+                        .local_to_global
+                        .insert(user_node_id, global_id.clone());
 
                     // Update the node with its global ID
                     if let Some(node) = chat.tree.nodes.get_mut(&user_node_id) {
@@ -4300,10 +4173,16 @@ fn canvas_mindmap_ui(
                     }
 
                     // Get references as global IDs
-                    let ref_globals: Vec<GlobalNodeId> = chat.tree.nodes.get(&user_node_id)
-                        .map(|n| n.references.iter()
-                            .filter_map(|&r| network_state.local_to_global.get(&r).cloned())
-                            .collect())
+                    let ref_globals: Vec<GlobalNodeId> = chat
+                        .tree
+                        .nodes
+                        .get(&user_node_id)
+                        .map(|n| {
+                            n.references
+                                .iter()
+                                .filter_map(|&r| network_state.local_to_global.get(&r).cloned())
+                                .collect()
+                        })
                         .unwrap_or_default();
 
                     // Send the message
@@ -4319,16 +4198,19 @@ fn canvas_mindmap_ui(
 
                 // Get all AI participants from current branch
                 let ai_models: Vec<String> = if let Some(branch_id) = chat.tree.active_branch {
-                    chat.tree.get_branch(branch_id)
-                        .map(|b| b.participants.iter()
-                            .filter_map(|pid| {
-                                chat.tree.get_participant(pid)
-                                    .and_then(|p| match &p.kind {
+                    chat.tree
+                        .get_branch(branch_id)
+                        .map(|b| {
+                            b.participants
+                                .iter()
+                                .filter_map(|pid| {
+                                    chat.tree.get_participant(pid).and_then(|p| match &p.kind {
                                         ParticipantKind::AI { model, .. } => Some(model.clone()),
                                         _ => None,
                                     })
-                            })
-                            .collect())
+                                })
+                                .collect()
+                        })
                         .unwrap_or_default()
                 } else {
                     Vec::new()
@@ -4347,31 +4229,31 @@ fn canvas_mindmap_ui(
                 let mut history = chat.tree.get_path_to(Some(user_node_id));
 
                 // If user node has references, inline them into the user's message
-                if let Some(user_node) = chat.tree.nodes.get(&user_node_id) {
-                    if !user_node.references.is_empty() {
-                        // Remove the last message (user's message) to modify it
-                        if let Some(mut user_message) = history.pop() {
-                            // Build reference context to prepend
-                            let mut ref_context = String::new();
-                            for &ref_id in &user_node.references {
-                                if let Some(ref_node) = chat.tree.nodes.get(&ref_id) {
-                                    let author_name = match &ref_node.message.author {
-                                        Author::User => "User",
-                                        Author::RemoteUser(name) => name.as_str(),
-                                        Author::Ai(m) => m.as_str(),
-                                        Author::System => "System",
-                                    };
-                                    ref_context.push_str(&format!(
-                                        "[Referring to earlier message from {}:]\n{}\n\n",
-                                        author_name, ref_node.message.body
-                                    ));
-                                }
+                if let Some(user_node) = chat.tree.nodes.get(&user_node_id)
+                    && !user_node.references.is_empty()
+                {
+                    // Remove the last message (user's message) to modify it
+                    if let Some(mut user_message) = history.pop() {
+                        // Build reference context to prepend
+                        let mut ref_context = String::new();
+                        for &ref_id in &user_node.references {
+                            if let Some(ref_node) = chat.tree.nodes.get(&ref_id) {
+                                let author_name = match &ref_node.message.author {
+                                    Author::User => "User",
+                                    Author::RemoteUser(name) => name.as_str(),
+                                    Author::Ai(m) => m.as_str(),
+                                    Author::System => "System",
+                                };
+                                ref_context.push_str(&format!(
+                                    "[Referring to earlier message from {}:]\n{}\n\n",
+                                    author_name, ref_node.message.body
+                                ));
                             }
-
-                            // Prepend references to user's message body
-                            user_message.body = format!("{}{}", ref_context, user_message.body);
-                            history.push(user_message);
                         }
+
+                        // Prepend references to user's message body
+                        user_message.body = format!("{}{}", ref_context, user_message.body);
+                        history.push(user_message);
                     }
                 }
 
@@ -4381,7 +4263,10 @@ fn canvas_mindmap_ui(
 
                 // Build participants info for multi-participant context
                 let participants_info: Option<String> = if chat.tree.participants.len() > 1 {
-                    let names: Vec<String> = chat.tree.participants.values()
+                    let names: Vec<String> = chat
+                        .tree
+                        .participants
+                        .values()
                         .map(|p| format!("- {}", p.display_name))
                         .collect();
                     Some(names.join("\n"))
@@ -4395,16 +4280,18 @@ fn canvas_mindmap_ui(
                 // Create response nodes and spawn streams for all AI participants
                 for model in ai_models {
                     // Create AI "thinking" node (all as children of user message = siblings)
-                    let ai_node_id = chat.tree.add_message(Some(user_node_id), ChatMessage::new_ai("...thinking...".to_string(), model.clone()));
+                    let ai_node_id = chat.tree.add_message(
+                        Some(user_node_id),
+                        ChatMessage::new_ai("...thinking...".to_string(), model.clone()),
+                    );
 
                     // Ensure AI participant is registered
                     let ai_participant_id = Participant::ai_id(&model);
-                    if let Some(branch_id) = chat.tree.active_branch {
-                        if let Some(branch) = chat.tree.get_branch_mut(branch_id) {
-                            if !branch.participants.contains(&ai_participant_id) {
-                                branch.participants.push(ai_participant_id.clone());
-                            }
-                        }
+                    if let Some(branch_id) = chat.tree.active_branch
+                        && let Some(branch) = chat.tree.get_branch_mut(branch_id)
+                        && !branch.participants.contains(&ai_participant_id)
+                    {
+                        branch.participants.push(ai_participant_id.clone());
                     }
                     chat.tree.ensure_participant(Participant::ai(&model));
 
@@ -4421,28 +4308,51 @@ fn canvas_mindmap_ui(
                     let participants_clone = participants_info.clone();
 
                     // Look up persona from AI participant
-                    let persona: Option<String> = chat.tree.get_participant(&ai_participant_id)
+                    let persona: Option<String> = chat
+                        .tree
+                        .get_participant(&ai_participant_id)
                         .and_then(|p| p.get_persona().map(|s| s.to_string()));
 
                     // Get and consume pending brief for this AI
                     let brief: Option<String> = chat.pending_briefs.remove(&ai_participant_id);
 
                     // Store brief in the AI node if there was one
-                    if brief.is_some() {
-                        if let Some(ai_node) = chat.tree.nodes.get_mut(&ai_node_id) {
-                            ai_node.brief = brief.clone();
-                        }
+                    if brief.is_some()
+                        && let Some(ai_node) = chat.tree.nodes.get_mut(&ai_node_id)
+                    {
+                        ai_node.brief = brief.clone();
                     }
 
                     let task = rt.0.spawn(async move {
                         let result = if is_claude_model(&model_clone) {
                             if let Some(api_key) = api_key_clone {
-                                send_to_claude(&history_clone, &model_clone, &api_key, ai_node_id, &reply_sender, persona.as_deref(), brief.as_deref(), &username_clone, participants_clone.as_deref()).await
+                                send_to_claude(
+                                    &history_clone,
+                                    &model_clone,
+                                    &api_key,
+                                    ai_node_id,
+                                    &reply_sender,
+                                    persona.as_deref(),
+                                    brief.as_deref(),
+                                    &username_clone,
+                                    participants_clone.as_deref(),
+                                )
+                                .await
                             } else {
                                 Err("Claude API key not configured".into())
                             }
                         } else {
-                            send_to_ollama(&history_clone, &model_clone, ai_node_id, &reply_sender, persona.as_deref(), brief.as_deref(), &username_clone, participants_clone.as_deref()).await
+                            send_to_ollama(
+                                &history_clone,
+                                &model_clone,
+                                ai_node_id,
+                                &reply_sender,
+                                persona.as_deref(),
+                                brief.as_deref(),
+                                &username_clone,
+                                participants_clone.as_deref(),
+                            )
+                            .await
                         };
 
                         if let Err(e) = result {
@@ -4454,10 +4364,13 @@ fn canvas_mindmap_ui(
                     });
 
                     // Track this stream
-                    channel.active_streams.insert(ai_node_id, ActiveStream {
-                        origin_node: user_node_id,
-                        task_handle: task.abort_handle(),
-                    });
+                    channel.active_streams.insert(
+                        ai_node_id,
+                        ActiveStream {
+                            origin_node: user_node_id,
+                            task_handle: task.abort_handle(),
+                        },
+                    );
                 }
 
                 // Set view and input to first AI node initially
@@ -4472,7 +4385,8 @@ fn canvas_mindmap_ui(
                 compute_tree_layout(&chat.tree, &mut canvas, first_ai_node_id);
                 if let Some(&user_pos) = canvas.node_positions.get(&user_node_id) {
                     // Center with user node visible
-                    let bottom_center = egui::Pos2::new(canvas_rect.center().x, canvas_rect.max.y - 150.0);
+                    let bottom_center =
+                        egui::Pos2::new(canvas_rect.center().x, canvas_rect.max.y - 150.0);
                     canvas.center_on(user_pos, bottom_center);
                 }
 
@@ -4481,10 +4395,13 @@ fn canvas_mindmap_ui(
         }
 
         // Process pending auto-responses
-        let pending_responses: Vec<(usize, String, usize)> = chat.pending_auto_responses.drain(..).collect();
+        let pending_responses: Vec<(usize, String, usize)> =
+            chat.pending_auto_responses.drain(..).collect();
         for (parent_node_id, model, _branch_id) in pending_responses {
             // Skip if this model already has an active stream for this parent
-            let already_streaming = channel.active_streams.values()
+            let already_streaming = channel
+                .active_streams
+                .values()
                 .any(|s| s.origin_node == parent_node_id);
             if already_streaming {
                 continue;
@@ -4493,7 +4410,7 @@ fn canvas_mindmap_ui(
             // Create AI "thinking" node
             let ai_node_id = chat.tree.add_message(
                 Some(parent_node_id),
-                ChatMessage::new_ai("...thinking...".to_string(), model.clone())
+                ChatMessage::new_ai("...thinking...".to_string(), model.clone()),
             );
 
             // Update view to follow the auto-responding AI
@@ -4506,22 +4423,27 @@ fn canvas_mindmap_ui(
 
             // Get persona from participant
             let ai_participant_id = Participant::ai_id(&model);
-            let persona: Option<String> = chat.tree.get_participant(&ai_participant_id)
+            let persona: Option<String> = chat
+                .tree
+                .get_participant(&ai_participant_id)
                 .and_then(|p| p.get_persona().map(|s| s.to_string()));
 
             // Get pending brief (consume it)
             let brief: Option<String> = chat.pending_briefs.remove(&ai_participant_id);
 
             // Store brief in the AI node if there was one
-            if brief.is_some() {
-                if let Some(ai_node) = chat.tree.nodes.get_mut(&ai_node_id) {
-                    ai_node.brief = brief.clone();
-                }
+            if brief.is_some()
+                && let Some(ai_node) = chat.tree.nodes.get_mut(&ai_node_id)
+            {
+                ai_node.brief = brief.clone();
             }
 
             // Build participants info for multi-participant conversations
             let participants_info: Option<String> = if chat.tree.participants.len() > 1 {
-                let names: Vec<String> = chat.tree.participants.values()
+                let names: Vec<String> = chat
+                    .tree
+                    .participants
+                    .values()
                     .map(|p| format!("- {}", p.display_name))
                     .collect();
                 Some(names.join("\n"))
@@ -4541,12 +4463,33 @@ fn canvas_mindmap_ui(
             let task = runtime.0.spawn(async move {
                 let result = if is_claude_model(&model_clone) {
                     if let Some(api_key) = api_key_clone {
-                        send_to_claude(&history_clone, &model_clone, &api_key, ai_node_id, &reply_sender, persona.as_deref(), brief.as_deref(), &username_clone, participants_clone.as_deref()).await
+                        send_to_claude(
+                            &history_clone,
+                            &model_clone,
+                            &api_key,
+                            ai_node_id,
+                            &reply_sender,
+                            persona.as_deref(),
+                            brief.as_deref(),
+                            &username_clone,
+                            participants_clone.as_deref(),
+                        )
+                        .await
                     } else {
                         Err("Claude API key not configured".into())
                     }
                 } else {
-                    send_to_ollama(&history_clone, &model_clone, ai_node_id, &reply_sender, persona.as_deref(), brief.as_deref(), &username_clone, participants_clone.as_deref()).await
+                    send_to_ollama(
+                        &history_clone,
+                        &model_clone,
+                        ai_node_id,
+                        &reply_sender,
+                        persona.as_deref(),
+                        brief.as_deref(),
+                        &username_clone,
+                        participants_clone.as_deref(),
+                    )
+                    .await
                 };
 
                 if let Err(e) = result {
@@ -4558,10 +4501,13 @@ fn canvas_mindmap_ui(
             });
 
             // Track this stream
-            channel.active_streams.insert(ai_node_id, ActiveStream {
-                origin_node: parent_node_id,
-                task_handle: task.abort_handle(),
-            });
+            channel.active_streams.insert(
+                ai_node_id,
+                ActiveStream {
+                    origin_node: parent_node_id,
+                    task_handle: task.abort_handle(),
+                },
+            );
 
             // Recompute layout
             compute_tree_layout(&chat.tree, &mut canvas, Some(ai_node_id));
@@ -4632,11 +4578,23 @@ fn render_connect_dialog(ctx: &egui::Context, chat: &mut ChatState) {
 fn render_editor_popup(ctx: &egui::Context, chat: &mut ChatState) {
     // Determine what we're editing
     let (is_open, title, placeholder) = if chat.editing_persona.is_some() {
-        (true, "Edit Persona", "Describe the AI's role, personality, or behavior...")
+        (
+            true,
+            "Edit Persona",
+            "Describe the AI's role, personality, or behavior...",
+        )
     } else if chat.editing_brief {
-        (true, "Add Brief", "Give specific instructions for this response...")
+        (
+            true,
+            "Add Brief",
+            "Give specific instructions for this response...",
+        )
     } else if chat.pending_ai_add.is_some() {
-        (true, "Set Persona for New AI", "Describe the AI's role (or leave empty for default)...")
+        (
+            true,
+            "Set Persona for New AI",
+            "Describe the AI's role (or leave empty for default)...",
+        )
     } else {
         (false, "", "")
     };
@@ -4664,13 +4622,16 @@ fn render_editor_popup(ctx: &egui::Context, chat: &mut ChatState) {
                     egui::TextEdit::multiline(buffer)
                         .hint_text(placeholder)
                         .desired_rows(6)
-                        .desired_width(f32::INFINITY)
+                        .desired_width(f32::INFINITY),
                 );
 
                 // Auto-respond checkbox (only when adding new AI)
                 if chat.pending_ai_add.is_some() {
                     ui.add_space(4.0);
-                    ui.checkbox(&mut chat.pending_ai_auto_respond, "Auto-respond to messages");
+                    ui.checkbox(
+                        &mut chat.pending_ai_auto_respond,
+                        "Auto-respond to messages",
+                    );
                 }
 
                 ui.add_space(8.0);
@@ -4686,7 +4647,9 @@ fn render_editor_popup(ctx: &egui::Context, chat: &mut ChatState) {
                             } else {
                                 Some(chat.persona_edit_buffer.clone())
                             };
-                            if let Some(participant) = chat.tree.get_participant_mut(&participant_id) {
+                            if let Some(participant) =
+                                chat.tree.get_participant_mut(&participant_id)
+                            {
                                 participant.set_persona(persona);
                             }
                             chat.persona_edit_buffer.clear();
@@ -4702,12 +4665,11 @@ fn render_editor_popup(ctx: &egui::Context, chat: &mut ChatState) {
                             let participant_id = participant.id.clone();
                             chat.tree.ensure_participant(participant);
                             // Add to current branch
-                            if let Some(branch_id) = chat.tree.active_branch {
-                                if let Some(branch) = chat.tree.get_branch_mut(branch_id) {
-                                    if !branch.participants.contains(&participant_id) {
-                                        branch.participants.push(participant_id);
-                                    }
-                                }
+                            if let Some(branch_id) = chat.tree.active_branch
+                                && let Some(branch) = chat.tree.get_branch_mut(branch_id)
+                                && !branch.participants.contains(&participant_id)
+                            {
+                                branch.participants.push(participant_id);
                             }
                             chat.persona_edit_buffer.clear();
                             chat.pending_ai_auto_respond = false;
@@ -4715,7 +4677,8 @@ fn render_editor_popup(ctx: &egui::Context, chat: &mut ChatState) {
                             // Save brief for the specified AI participant
                             if let Some(participant_id) = chat.editing_brief_for.take() {
                                 if !chat.brief_edit_buffer.trim().is_empty() {
-                                    chat.pending_briefs.insert(participant_id, chat.brief_edit_buffer.clone());
+                                    chat.pending_briefs
+                                        .insert(participant_id, chat.brief_edit_buffer.clone());
                                 } else {
                                     // Empty brief = remove pending brief
                                     chat.pending_briefs.remove(&participant_id);
@@ -4739,7 +4702,11 @@ fn render_editor_popup(ctx: &egui::Context, chat: &mut ChatState) {
                     // Show default persona hint for persona editing
                     if chat.editing_persona.is_some() || chat.pending_ai_add.is_some() {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(egui::RichText::new("Empty = default (helpful AI assistant)").weak().small());
+                            ui.label(
+                                egui::RichText::new("Empty = default (helpful AI assistant)")
+                                    .weak()
+                                    .small(),
+                            );
                         });
                     }
                 });
@@ -4768,10 +4735,14 @@ fn load_transcript(path: &PathBuf) -> Result<ConversationTree, Box<dyn std::erro
         }
         Err(e) => {
             // Try to provide helpful error message
-            Err(format!("Failed to parse transcript file. Expected either:\n\
+            Err(format!(
+                "Failed to parse transcript file. Expected either:\n\
                         - New format: ConversationTree object\n\
                         - Old format: Array of ChatMessage objects\n\
-                        Parse error: {}", e).into())
+                        Parse error: {}",
+                e
+            )
+            .into())
         }
     }
 }
@@ -4792,40 +4763,36 @@ fn find_latest_conversation(folder: &PathBuf) -> Result<PathBuf, Box<dyn std::er
         // Check for new format: subdirectory with conversation.json
         if path.is_dir() {
             let conv_json = path.join("conversation.json");
-            if conv_json.exists() {
-                if let Ok(metadata) = fs::metadata(&conv_json) {
-                    if let Ok(modified) = metadata.modified() {
-                        latest_file = match latest_file {
-                            None => Some((conv_json, modified)),
-                            Some((_, ref latest_time)) if modified > *latest_time => {
-                                Some((conv_json, modified))
-                            }
-                            _ => latest_file,
-                        };
+            if conv_json.exists()
+                && let Ok(metadata) = fs::metadata(&conv_json)
+                && let Ok(modified) = metadata.modified()
+            {
+                latest_file = match latest_file {
+                    None => Some((conv_json, modified)),
+                    Some((_, ref latest_time)) if modified > *latest_time => {
+                        Some((conv_json, modified))
                     }
-                }
+                    _ => latest_file,
+                };
             }
         }
 
         // Check for old format: transcript_*.json files (backward compatibility)
         if path.is_file()
             && path.extension().and_then(|s| s.to_str()) == Some("json")
-            && path.file_name()
+            && path
+                .file_name()
                 .and_then(|s| s.to_str())
                 .map(|s| s.starts_with("transcript_"))
                 .unwrap_or(false)
+            && let Ok(metadata) = entry.metadata()
+            && let Ok(modified) = metadata.modified()
         {
-            if let Ok(metadata) = entry.metadata() {
-                if let Ok(modified) = metadata.modified() {
-                    latest_file = match latest_file {
-                        None => Some((path, modified)),
-                        Some((_, ref latest_time)) if modified > *latest_time => {
-                            Some((path, modified))
-                        }
-                        _ => latest_file,
-                    };
-                }
-            }
+            latest_file = match latest_file {
+                None => Some((path, modified)),
+                Some((_, ref latest_time)) if modified > *latest_time => Some((path, modified)),
+                _ => latest_file,
+            };
         }
     }
 
@@ -4835,17 +4802,19 @@ fn find_latest_conversation(folder: &PathBuf) -> Result<PathBuf, Box<dyn std::er
 }
 
 /// Get the folder path for a conversation
-fn get_conversation_folder(conversations_folder: &PathBuf, conversation_id: &str) -> PathBuf {
+fn get_conversation_folder(conversations_folder: &Path, conversation_id: &str) -> PathBuf {
     conversations_folder.join(conversation_id)
 }
 
 /// Save conversation to its folder (JSON, Markdown, and artifacts)
 fn save_conversation(
     tree: &ConversationTree,
-    conversations_folder: &PathBuf,
+    conversations_folder: &Path,
 ) -> Result<(PathBuf, PathBuf), String> {
     // Get or generate conversation ID
-    let conversation_id = tree.conversation_id.clone()
+    let conversation_id = tree
+        .conversation_id
+        .clone()
         .unwrap_or_else(|| Utc::now().format("%Y-%m-%d_%H-%M-%S").to_string());
 
     let conv_folder = get_conversation_folder(conversations_folder, &conversation_id);
@@ -4865,8 +4834,7 @@ fn save_conversation(
     let json_data = serde_json::to_string_pretty(&tree_to_save)
         .map_err(|e| format!("Failed to serialize to JSON: {}", e))?;
 
-    fs::write(&json_path, json_data)
-        .map_err(|e| format!("Failed to write JSON file: {}", e))?;
+    fs::write(&json_path, json_data).map_err(|e| format!("Failed to write JSON file: {}", e))?;
 
     // Save Markdown (currently viewed path only)
     let history = tree.get_view_path();
@@ -4899,10 +4867,7 @@ fn format_transcript_as_markdown(history: &[ChatMessage]) -> String {
 /// Fetch available models from Ollama
 async fn fetch_ollama_models() -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
     let client = reqwest::Client::new();
-    let resp = client
-        .get("http://localhost:11434/api/tags")
-        .send()
-        .await?;
+    let resp = client.get("http://localhost:11434/api/tags").send().await?;
 
     if !resp.status().is_success() {
         let status = resp.status();
@@ -4961,7 +4926,11 @@ const SYSTEM_PROMPT_FORMATTING: &str = r#"When providing code or structured outp
 Be concise, accurate, and helpful."#;
 
 /// Build a complete system prompt from persona (persistent), brief (one-off), and participants
-fn build_system_prompt(persona: Option<&str>, brief: Option<&str>, participants_info: Option<&str>) -> String {
+fn build_system_prompt(
+    persona: Option<&str>,
+    brief: Option<&str>,
+    participants_info: Option<&str>,
+) -> String {
     let persona_text = persona.unwrap_or(DEFAULT_AI_PERSONA);
     let mut prompt = format!("{}\n\n{}", persona_text, SYSTEM_PROMPT_FORMATTING);
 
@@ -5035,7 +5004,11 @@ async fn send_to_ollama(
             }
 
             let json: Value = serde_json::from_slice(line).map_err(|e| {
-                format!("Failed to parse NDJSON line: {} – {}", e, String::from_utf8_lossy(line))
+                format!(
+                    "Failed to parse NDJSON line: {} – {}",
+                    e,
+                    String::from_utf8_lossy(line)
+                )
             })?;
 
             if let Some(err) = json.get("error").and_then(|e| e.as_str()) {
@@ -5056,7 +5029,11 @@ async fn send_to_ollama(
 
     if !leftover.is_empty() {
         let json: Value = serde_json::from_slice(&leftover).map_err(|e| {
-            format!("Failed to parse final NDJSON fragment: {} – {}", e, String::from_utf8_lossy(&leftover))
+            format!(
+                "Failed to parse final NDJSON fragment: {} – {}",
+                e,
+                String::from_utf8_lossy(&leftover)
+            )
         })?;
 
         if let Some(err) = json.get("error").and_then(|e| e.as_str()) {
@@ -5186,19 +5163,22 @@ async fn send_to_claude(
             if let Some(event_type) = json.get("type").and_then(|t| t.as_str()) {
                 match event_type {
                     "content_block_delta" => {
-                        if let Some(delta) = json.get("delta") {
-                            if let Some(text) = delta.get("text").and_then(|t| t.as_str()) {
-                                full_answer.push_str(text);
-                                let _ = reply_sender.send(StreamMessage {
-                                    target_ai_node,
-                                    content: ChatMessage::new_ai(text.to_string(), model.to_string()),
-                                });
-                            }
+                        if let Some(delta) = json.get("delta")
+                            && let Some(text) = delta.get("text").and_then(|t| t.as_str())
+                        {
+                            full_answer.push_str(text);
+                            let _ = reply_sender.send(StreamMessage {
+                                target_ai_node,
+                                content: ChatMessage::new_ai(text.to_string(), model.to_string()),
+                            });
                         }
                     }
                     "error" => {
                         if let Some(error) = json.get("error") {
-                            let error_msg = error.get("message").and_then(|m| m.as_str()).unwrap_or("Unknown error");
+                            let error_msg = error
+                                .get("message")
+                                .and_then(|m| m.as_str())
+                                .unwrap_or("Unknown error");
                             return Err(format!("Claude API error: {}", error_msg).into());
                         }
                     }
@@ -5241,25 +5221,34 @@ fn build_conversation_prompt(history: &[ChatMessage], local_username: &str) -> S
     full_prompt
 }
 
-fn render_message(ui: &mut egui::Ui, text: &str) {
-    let mut cache = CommonMarkCache::default();
-    CommonMarkViewer::new().show(ui, &mut cache, text);
-}
-
 fn setup_egui_style(mut commands: Commands, mut egui_ctx: EguiContexts, config: Res<Config>) {
     let font_sans = FontData::from_static(include_bytes!(".././assets/fonts/GoogleSansFlex.ttf"));
-    let font_mono = FontData::from_static(include_bytes!(".././assets/fonts/GoogleSansCode-Regular.ttf"));
+    let font_mono = FontData::from_static(include_bytes!(
+        ".././assets/fonts/GoogleSansCode-Regular.ttf"
+    ));
     let font_emoji = FontData::from_static(include_bytes!(".././assets/fonts/Symbola.ttf"));
 
     let mut fonts = FontDefinitions::default();
     fonts.font_data.clear();
 
-    fonts.font_data.insert("FontSans".to_owned(), Arc::new(font_sans));
-    fonts.font_data.insert("FontMono".to_owned(), Arc::new(font_mono));
-    fonts.font_data.insert("FontEmoji".to_owned(), Arc::new(font_emoji));
+    fonts
+        .font_data
+        .insert("FontSans".to_owned(), Arc::new(font_sans));
+    fonts
+        .font_data
+        .insert("FontMono".to_owned(), Arc::new(font_mono));
+    fonts
+        .font_data
+        .insert("FontEmoji".to_owned(), Arc::new(font_emoji));
 
-    fonts.families.insert(FontFamily::Proportional, vec!["FontSans".to_owned(), "FontEmoji".to_owned()]);
-    fonts.families.insert(FontFamily::Monospace, vec!["FontMono".to_owned(), "FontEmoji".to_owned()]);
+    fonts.families.insert(
+        FontFamily::Proportional,
+        vec!["FontSans".to_owned(), "FontEmoji".to_owned()],
+    );
+    fonts.families.insert(
+        FontFamily::Monospace,
+        vec!["FontMono".to_owned(), "FontEmoji".to_owned()],
+    );
 
     let ctx = egui_ctx.ctx_mut().unwrap();
     ctx.set_fonts(fonts);
@@ -5282,34 +5271,6 @@ fn setup_egui_style(mut commands: Commands, mut egui_ctx: EguiContexts, config: 
 
     ctx.set_style(style);
     commands.init_resource::<EguiStyleReady>();
-}
-
-/// Recursively delete System‑only nodes that have no children.
-fn prune_empty_system_branch(tree: &mut ConversationTree, node_id: usize) {
-    // Stop at the root – we never delete the root here (the UI already handles root‑deletion).
-    let parent = match tree.nodes.get(&node_id).and_then(|n| n.parent) {
-        Some(p) => p,
-        None => return,
-    };
-
-    // If the node is a System message **and** has no children → safe to delete.
-    let should_remove = {
-        let node = &tree.nodes[&node_id];
-        matches!(node.message.author, Author::System) && node.children.is_empty()
-    };
-
-    if should_remove {
-        // Remove the node itself.
-        tree.nodes.remove(&node_id);
-
-        // Remove the reference from its parent.
-        if let Some(pnode) = tree.nodes.get_mut(&parent) {
-            pnode.children.retain(|&c| c != node_id);
-        }
-
-        // If the parent itself now became a System‑only leaf, keep climbing.
-        prune_empty_system_branch(tree, parent)
-    }
 }
 
 fn startup(mut commands: Commands, _marker: NonSendMarker) {
@@ -5357,7 +5318,10 @@ fn startup(mut commands: Commands, _marker: NonSendMarker) {
             "claude-opus-4-20250514".to_string(),
             "claude-3-5-haiku-20241022".to_string(),
         ];
-        println!("✅ Claude API key configured, adding {} Claude models", claude_models.len());
+        println!(
+            "✅ Claude API key configured, adding {} Claude models",
+            claude_models.len()
+        );
         all_models.extend(claude_models);
     }
 
@@ -5370,7 +5334,9 @@ fn startup(mut commands: Commands, _marker: NonSendMarker) {
         Err(e) => {
             eprintln!("⚠️ Failed to fetch models from Ollama: {}", e);
             if all_models.is_empty() {
-                eprintln!("   Using fallback model list. Make sure Ollama is running or configure Claude API key.");
+                eprintln!(
+                    "   Using fallback model list. Make sure Ollama is running or configure Claude API key."
+                );
                 all_models.push("qwen3-coder:latest".to_string());
             }
         }
@@ -5381,7 +5347,10 @@ fn startup(mut commands: Commands, _marker: NonSendMarker) {
     if config_model_available {
         println!("✅ Configured model '{}' is available", config.model);
     } else if !all_models.is_empty() {
-        println!("⚠️ Configured model '{}' not found, first available: '{}'", config.model, all_models[0]);
+        println!(
+            "⚠️ Configured model '{}' not found, first available: '{}'",
+            config.model, all_models[0]
+        );
     }
 
     available_models.models = all_models;
@@ -5425,11 +5394,20 @@ fn startup(mut commands: Commands, _marker: NonSendMarker) {
                 }
                 let message_count = tree.get_current_path().len();
                 chat_state.tree = tree;
-                println!("✅ Loaded conversation tree with {} messages in current path from {:?}", message_count, conversation_path);
+                println!(
+                    "✅ Loaded conversation tree with {} messages in current path from {:?}",
+                    message_count, conversation_path
+                );
             }
             Err(e) => {
-                eprintln!("⚠️ Failed to load conversation from {:?}: {}", conversation_path, e);
-                chat_state.push_system(format!("⚠️ Failed to load conversation from {:?}: {}", conversation_path, e));
+                eprintln!(
+                    "⚠️ Failed to load conversation from {:?}: {}",
+                    conversation_path, e
+                );
+                chat_state.push_system(format!(
+                    "⚠️ Failed to load conversation from {:?}: {}",
+                    conversation_path, e
+                ));
             }
         }
     }
@@ -5443,291 +5421,46 @@ fn startup(mut commands: Commands, _marker: NonSendMarker) {
     commands.spawn(Camera2d);
 }
 
-// Recursive function to render the tree from a given node
-fn render_tree_from_node(
-    ui: &mut egui::Ui,
-    tree: &ConversationTree,
-    node_id: usize,
-    view_path_ids: &[usize],
-    is_streaming: bool,
-    depth: usize,
-    tab_clicked: &mut Option<(usize, usize)>,
-    node_clicked: &mut Option<usize>,
-    node_to_delete: &mut Option<usize>,
-    pending_scroll_to: &mut Option<usize>,
-    node_rects: &mut Vec<(usize, egui::Rect)>,
-) {
-    let Some(node) = tree.nodes.get(&node_id) else { return };
-
-    let is_on_view_path = view_path_ids.contains(&node_id);
-    let is_view_position = view_path_ids.last() == Some(&node_id);
-    // Selection (green border) indicates insertion point (ai_response_target), not necessarily the view node
-    let is_selected_position = tree.ai_response_target == Some(node_id);
-
-    // Render the message bubble first
-    ui.add_space(8.0);
-
-    let (bg_color, align) = match node.message.author {
-        Author::Ai(_) => (egui::Color32::from_rgb(35, 45, 55), egui::Align::LEFT),
-        Author::User => (egui::Color32::from_rgb(55, 45, 30), egui::Align::RIGHT),
-        Author::RemoteUser(_) => (egui::Color32::from_rgb(30, 50, 40), egui::Align::LEFT),
-        Author::System => (egui::Color32::from_rgb(35, 45, 55), egui::Align::LEFT),
-    };
-
-    ui.horizontal(|ui| {
-        let half_width = ui.available_width() / 2.0;
-
-        if align == egui::Align::RIGHT {
-            ui.add_space(half_width + 10.0);
-        }
-
-        let stroke = if is_selected_position {
-            egui::Stroke::new(2.0, egui::Color32::from_rgb(100, 200, 100))
-        } else {
-            egui::Stroke::new(1.0, egui::Color32::from_gray(60))
-        };
-
-        // Render the bubble
-        let frame_response = egui::Frame::NONE
-            .fill(bg_color)
-            .stroke(stroke)
-            .corner_radius(egui::CornerRadius::same(6))
-            .inner_margin(egui::Margin::same(8))
-            .show(ui, |ui| {
-                ui.set_max_width(half_width - 25.0);
-
-                // Show model name for AI messages
-                if let Author::Ai(ref model) = node.message.author {
-                    ui.label(egui::RichText::new(format!("Model: {}", model))
-                        .small()
-                        .italics()
-                        .color(egui::Color32::from_gray(150)));
-                    ui.add_space(4.0);
-                }
-
-                render_message(ui, &node.message.body);
-            });
-
-        let bubble_rect = frame_response.response.rect;
-        // Track this node's rect for scroll-based view updates
-        node_rects.push((node_id, bubble_rect));
-
-        // If this node is the pending scroll target, scroll it into view now
-        if let Some(target) = pending_scroll_to.as_ref() {
-            if *target == node_id {
-                ui.scroll_to_rect(bubble_rect, Some(egui::Align::Center));
-                *pending_scroll_to = None;
-            }
-        }
-
-        // Check if bubble was clicked (but not the delete button area)
-        let bubble_response = ui.interact(
-            bubble_rect,                     // the area we just drew
-            ui.id().with("bubble").with(node_id), // a unique id for this node
-            egui::Sense::click(),           // we want click information
-        );
-
-        if bubble_response.clicked() {
-            *node_clicked = Some(node_id);
-        }
-
-        // Visual feedback on hover
-        if frame_response.response.hovered() && !is_view_position && !is_streaming {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-
-        // Draw delete button on top of the bubble at top-right
-        if !is_streaming {
-            let delete_button_pos = egui::Pos2::new(
-                bubble_rect.max.x - 20.0,
-                bubble_rect.min.y + 8.0
-            );
-            let delete_button_rect = egui::Rect::from_center_size(
-                delete_button_pos,
-                egui::Vec2::splat(28.0)
-            );
-
-            // Check if mouse is over delete button
-            let delete_response = ui.interact(
-                delete_button_rect,
-                ui.id().with("delete").with(node_id),
-                egui::Sense::click()
-            );
-
-            // Draw delete button
-            let button_color = if delete_response.hovered() {
-                egui::Color32::from_rgb(240, 100, 100)
-            } else {
-                egui::Color32::from_rgba_premultiplied(200, 80, 80, 220)
-            };
-
-            ui.painter().circle_filled(
-                delete_button_pos,
-                14.0,
-                button_color
-            );
-
-            ui.painter().text(
-                delete_button_pos,
-                egui::Align2::CENTER_CENTER,
-                "✕",
-                egui::FontId::proportional(16.0),
-                egui::Color32::WHITE,
-            );
-
-            if delete_response.clicked() {
-                *node_to_delete = Some(node_id);
-            }
-
-            if delete_response.hovered() {
-                egui::Tooltip::always_open(
-                    ui.ctx().clone(),
-                    ui.layer_id(),
-                    ui.id().with("delete_tooltip").with(node_id),
-                    egui::PopupAnchor::Pointer,
-                ).show(|ui| {
-                    if node.parent.is_some() {
-                        ui.label("Delete this node and all its children");
-                    } else {
-                        ui.label("Delete entire conversation (start fresh)");
-                    }
-                });
-            }
-        }
-    });
-
-    // Get all children
-    let children: Vec<(usize, &ConversationNode)> = node.children.iter()
-        .filter_map(|&child_id| tree.nodes.get(&child_id).map(|n| (child_id, n)))
-        .collect();
-
-    if children.is_empty() {
-        ui.add_space(4.0);
-        ui.separator();
-        return;
-    }
-
-    // Determine which child is selected (only when the current node is explicitly on the view path with a next node)
-    let selected_child_idx_opt: Option<usize> = if is_on_view_path && depth < view_path_ids.len() - 1 {
-        // Find which child is on the view path
-        children
-            .iter()
-            .position(|(child_id, _)| view_path_ids.get(depth + 1) == Some(child_id))
-    } else {
-        None
-    };
-
-    // Show branch tabs only when there is more than one child (actual branching)
-    let show_tabs = children.len() > 1;
-
-    if show_tabs {
-        ui.add_space(8.0);
-
-        // Create a prominent tab bar
-        egui::Frame::new()
-            .fill(egui::Color32::from_rgb(40, 40, 50))
-            .inner_margin(egui::Margin::symmetric(12, 8))
-            .corner_radius(egui::CornerRadius::same(6))
-            .stroke(egui::Stroke::new(1.0, egui::Color32::from_gray(70)))
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-
-                    for (child_idx, (_child_id, child_node)) in children.iter().enumerate() {
-                        let is_selected = selected_child_idx_opt.map_or(false, |idx| idx == child_idx);
-
-                        let author_label = match &child_node.message.author {
-                            Author::User => "User",
-                            Author::RemoteUser(name) => name.as_str(),
-                            Author::Ai(model) => model.as_str(),
-                            Author::System => "Sys",
-                        };
-                        let preview = child_node.message.body.chars().take(30).collect::<String>();
-                        let tab_label = if children.len() == 1 {
-                            format!("[{}] {}...", author_label, preview)
-                        } else {
-                            format!("[{}] {}...", author_label, preview)
-                        };
-
-                        let button = if is_selected {
-                            egui::Button::new(egui::RichText::new(&tab_label).strong().size(13.0))
-                                .fill(egui::Color32::from_rgb(70, 90, 110))
-                                .stroke(egui::Stroke::new(2.0, egui::Color32::from_rgb(100, 140, 180)))
-                        } else {
-                            egui::Button::new(egui::RichText::new(&tab_label).size(13.0))
-                                .fill(egui::Color32::from_rgb(50, 50, 60))
-                                .stroke(egui::Stroke::new(1.0, egui::Color32::from_gray(90)))
-                        };
-
-                        if ui.add(button).clicked() && !is_selected {
-                            *tab_clicked = Some((node_id, child_idx));
-                        }
-                    }
-
-                    if children.len() > 1 {
-                        if let Some(sel) = selected_child_idx_opt {
-                            ui.label(egui::RichText::new(
-                                format!("  {}/{}", sel + 1, children.len())
-                            ).color(egui::Color32::from_rgb(150, 150, 170)).size(12.0));
-                        } else {
-                            ui.label(egui::RichText::new(
-                                format!("  {}/{}", 0, children.len())
-                            ).color(egui::Color32::from_rgb(150, 150, 170)).size(12.0));
-                        }
-                    }
-                });
-            });
-    }
-
-    ui.add_space(4.0);
-    ui.separator();
-
-    // Decide which child subtree to render next:
-    // 1) Prefer the explicitly selected child along the view path.
-    // 2) Otherwise, to keep the screen filled on the current branch, preview the child that leads towards the ai_response_target (if under this ancestor).
-    // 3) If none matches and there is exactly one child, preview that single child.
-    let mut next_child_idx_opt = selected_child_idx_opt;
-    if next_child_idx_opt.is_none() {
-        if !children.is_empty() {
-            // Try to follow the ai_response_target path if it lies under this ancestor
-            if let Some(target_id) = tree.ai_response_target {
-                // Find a child that is an ancestor of the target
-                if let Some((idx, _)) = children
-                    .iter()
-                    .enumerate()
-                    .find(|(_i, (cid, _))| tree.is_ancestor_of(*cid, target_id))
-                {
-                    next_child_idx_opt = Some(idx);
-                }
-            }
-            // Fallback: if there is only one child, preview it to keep continuity
-            if next_child_idx_opt.is_none() && children.len() == 1 {
-                next_child_idx_opt = Some(0);
-            }
-        }
-    }
-
-    if let Some(next_idx) = next_child_idx_opt {
-        if let Some((child_id, _)) = children.get(next_idx) {
-            render_tree_from_node(ui, tree, *child_id, &view_path_ids, is_streaming, depth + 1, tab_clicked, node_clicked, node_to_delete, pending_scroll_to, node_rects);
-        }
-    }
+struct NavIntent {
+    send_requested: bool,
+    up: bool,
+    down: bool,
+    prev: bool,
+    next: bool,
 }
-
-struct NavIntent { send_requested: bool, up: bool, down: bool, prev: bool, next: bool }
-fn read_nav_intent(keyboard_events: &mut MessageReader<KeyboardInput>, keys: &ButtonInput<KeyCode>) -> NavIntent {
-    let mut nav = NavIntent { send_requested: false, up: false, down: false, prev: false, next: false };
+fn read_nav_intent(
+    keyboard_events: &mut MessageReader<KeyboardInput>,
+    keys: &ButtonInput<KeyCode>,
+) -> NavIntent {
+    let mut nav = NavIntent {
+        send_requested: false,
+        up: false,
+        down: false,
+        prev: false,
+        next: false,
+    };
     for ev in keyboard_events.read() {
         if ev.state == ButtonState::Pressed {
             let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
             let super_key = keys.pressed(KeyCode::SuperLeft) || keys.pressed(KeyCode::SuperRight);
             let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
             match ev.key_code {
-                KeyCode::Enter if ctrl || super_key => { nav.send_requested = true; break; }
-                KeyCode::ArrowUp if alt => { nav.up = true; }
-                KeyCode::ArrowDown if alt => { nav.down = true; }
-                KeyCode::ArrowLeft if alt => { nav.prev = true; }
-                KeyCode::ArrowRight if alt => { nav.next = true; }
+                KeyCode::Enter if ctrl || super_key => {
+                    nav.send_requested = true;
+                    break;
+                }
+                KeyCode::ArrowUp if alt => {
+                    nav.up = true;
+                }
+                KeyCode::ArrowDown if alt => {
+                    nav.down = true;
+                }
+                KeyCode::ArrowLeft if alt => {
+                    nav.prev = true;
+                }
+                KeyCode::ArrowRight if alt => {
+                    nav.next = true;
+                }
                 _ => {}
             }
         }
@@ -5762,7 +5495,10 @@ fn handle_network_connections(
 
         if let Some(ref channel) = network_channel {
             // Collect all local AI models from participants
-            let ai_models: Vec<String> = chat.tree.participants.values()
+            let ai_models: Vec<String> = chat
+                .tree
+                .participants
+                .values()
                 .filter_map(|p| {
                     if let ParticipantKind::AI { model, .. } = &p.kind {
                         Some(model.clone())
@@ -5809,7 +5545,10 @@ fn handle_network_connections(
             let display_name_clone = display_name.clone();
 
             // Get AI participants from the conversation (not all available models)
-            let ai_models: Vec<String> = chat.tree.participants.values()
+            let ai_models: Vec<String> = chat
+                .tree
+                .participants
+                .values()
                 .filter_map(|p| {
                     if let ParticipantKind::AI { model, .. } = &p.kind {
                         Some(model.clone())
@@ -5820,9 +5559,14 @@ fn handle_network_connections(
                 .collect();
 
             runtime.0.spawn(async move {
-                let result = connect_to_server(&addr_clone, &user_id_clone, &display_name_clone, ai_models).await;
-                let _ = tx.send(result.map(|(rx, tx)| (rx, tx, user_id_clone, display_name_clone))
-                    .map_err(|e| e.to_string()));
+                let result =
+                    connect_to_server(&addr_clone, &user_id_clone, &display_name_clone, ai_models)
+                        .await;
+                let _ = tx.send(
+                    result
+                        .map(|(rx, tx)| (rx, tx, user_id_clone, display_name_clone))
+                        .map_err(|e| e.to_string()),
+                );
             });
 
             commands.insert_resource(PendingConnection {
@@ -5837,7 +5581,10 @@ fn handle_network_connections(
         match pending_conn.receiver.try_recv() {
             Ok(Ok((incoming_rx, outgoing_tx, user_id, display_name))) => {
                 // Connection succeeded
-                println!("Connected to {} as {} ({})", pending_conn.server_addr, display_name, user_id);
+                println!(
+                    "Connected to {} as {} ({})",
+                    pending_conn.server_addr, display_name, user_id
+                );
 
                 // Update network state
                 network_state.connected_to = Some(pending_conn.server_addr.clone());
@@ -5886,7 +5633,9 @@ fn process_network_messages(
     mut chat: ResMut<ChatState>,
     mut canvas: ResMut<CanvasState>,
 ) {
-    let Some(channel) = network_channel.as_mut() else { return };
+    let Some(channel) = network_channel.as_mut() else {
+        return;
+    };
 
     while let Ok(msg) = channel.incoming_rx.try_recv() {
         match msg {
@@ -5898,15 +5647,20 @@ fn process_network_messages(
                 let mut user_descriptions: Vec<String> = Vec::new();
 
                 for (user_id, display_name) in users {
-                    network_state.remote_users.insert(user_id.clone(), display_name.clone());
+                    network_state
+                        .remote_users
+                        .insert(user_id.clone(), display_name.clone());
                     network_state.online_users.insert(user_id.clone());
 
                     // Add remote participant to conversation if not already present
                     let participant_id = Participant::remote_user_id(&user_id);
-                    if !chat.tree.participants.contains_key(&participant_id) {
+                    if let std::collections::hash_map::Entry::Vacant(e) =
+                        chat.tree.participants.entry(participant_id)
+                    {
                         let server = network_state.connected_to.clone().unwrap_or_default();
-                        let participant = Participant::remote_user(&user_id, &display_name, &server);
-                        chat.tree.participants.insert(participant_id, participant);
+                        let participant =
+                            Participant::remote_user(&user_id, &display_name, &server);
+                        e.insert(participant);
                     }
 
                     user_descriptions.push(display_name.clone());
@@ -5918,22 +5672,35 @@ fn process_network_messages(
                 chat.tree.add_message(parent, join_msg);
                 canvas.layout_dirty = true;
             }
-            NetworkMessage::UserJoined { user_id, display_name, ai_models } => {
+            NetworkMessage::UserJoined {
+                user_id,
+                display_name,
+                ai_models,
+            } => {
                 println!("User joined: {} ({})", display_name, user_id);
-                network_state.remote_users.insert(user_id.clone(), display_name.clone());
-                network_state.remote_user_ai_models.insert(user_id.clone(), ai_models.clone());
+                network_state
+                    .remote_users
+                    .insert(user_id.clone(), display_name.clone());
+                network_state
+                    .remote_user_ai_models
+                    .insert(user_id.clone(), ai_models.clone());
                 network_state.online_users.insert(user_id.clone());
 
                 // Add remote participant
                 let participant_id = Participant::remote_user_id(&user_id);
-                if !chat.tree.participants.contains_key(&participant_id) {
+                if let std::collections::hash_map::Entry::Vacant(e) =
+                    chat.tree.participants.entry(participant_id)
+                {
                     let server = network_state.connected_to.clone().unwrap_or_default();
                     let participant = Participant::remote_user(&user_id, &display_name, &server);
-                    chat.tree.participants.insert(participant_id, participant);
+                    e.insert(participant);
                 }
 
                 // Send our participants (AI models) so the new client knows about them
-                let my_ai_models: Vec<String> = chat.tree.participants.values()
+                let my_ai_models: Vec<String> = chat
+                    .tree
+                    .participants
+                    .values()
                     .filter_map(|p| {
                         if let ParticipantKind::AI { model, .. } = &p.kind {
                             Some(model.clone())
@@ -5953,14 +5720,22 @@ fn process_network_messages(
                 let join_text = if ai_models.is_empty() {
                     format!("📥 {} joined the conversation", display_name)
                 } else {
-                    format!("📥 {} joined the conversation ({})", display_name, ai_models.join(", "))
+                    format!(
+                        "📥 {} joined the conversation ({})",
+                        display_name,
+                        ai_models.join(", ")
+                    )
                 };
                 let join_msg = ChatMessage::new_system(join_text);
                 let parent = chat.tree.ai_response_target.or(chat.tree.root);
                 chat.tree.add_message(parent, join_msg);
                 canvas.layout_dirty = true;
             }
-            NetworkMessage::UserLeft { user_id, display_name, ai_models } => {
+            NetworkMessage::UserLeft {
+                user_id,
+                display_name,
+                ai_models,
+            } => {
                 println!("User left: {} ({})", display_name, user_id);
                 network_state.online_users.remove(&user_id);
                 // Keep in remote_users so their messages still display
@@ -5969,18 +5744,27 @@ fn process_network_messages(
                 let leave_text = if ai_models.is_empty() {
                     format!("📤 {} left the conversation", display_name)
                 } else {
-                    format!("📤 {} left the conversation ({})", display_name, ai_models.join(", "))
+                    format!(
+                        "📤 {} left the conversation ({})",
+                        display_name,
+                        ai_models.join(", ")
+                    )
                 };
                 let leave_msg = ChatMessage::new_system(leave_text);
                 let parent = chat.tree.ai_response_target.or(chat.tree.root);
                 chat.tree.add_message(parent, leave_msg);
                 canvas.layout_dirty = true;
             }
-            NetworkMessage::ParticipantAdded { user_id, display_name, ai_model } => {
+            NetworkMessage::ParticipantAdded {
+                user_id,
+                display_name,
+                ai_model,
+            } => {
                 println!("Participant added by {}: {}", display_name, ai_model);
 
                 // Track the AI model for this remote user
-                network_state.remote_user_ai_models
+                network_state
+                    .remote_user_ai_models
                     .entry(user_id)
                     .or_default()
                     .push(ai_model.clone());
@@ -5992,11 +5776,19 @@ fn process_network_messages(
                 chat.tree.add_message(parent, sys_msg);
                 canvas.layout_dirty = true;
             }
-            NetworkMessage::MyParticipants { user_id, display_name, ai_models } => {
-                println!("Received participants from {}: {:?}", display_name, ai_models);
+            NetworkMessage::MyParticipants {
+                user_id,
+                display_name,
+                ai_models,
+            } => {
+                println!(
+                    "Received participants from {}: {:?}",
+                    display_name, ai_models
+                );
 
                 // Track all AI models for this remote user
-                network_state.remote_user_ai_models
+                network_state
+                    .remote_user_ai_models
                     .entry(user_id.clone())
                     .or_default()
                     .extend(ai_models.clone());
@@ -6005,18 +5797,35 @@ fn process_network_messages(
                 let msg_text = if ai_models.is_empty() {
                     format!("📥 Already here: {}", display_name)
                 } else {
-                    format!("📥 Already here: {} ({})", display_name, ai_models.join(", "))
+                    format!(
+                        "📥 Already here: {} ({})",
+                        display_name,
+                        ai_models.join(", ")
+                    )
                 };
                 let sys_msg = ChatMessage::new_system(msg_text);
                 let parent = chat.tree.ai_response_target.or(chat.tree.root);
                 chat.tree.add_message(parent, sys_msg);
                 canvas.layout_dirty = true;
             }
-            NetworkMessage::Chat { node_id, from_user, display_name, content, parent, references } => {
-                println!("Received chat from {} ({}): {}", display_name, from_user, &content[..content.len().min(50)]);
+            NetworkMessage::Chat {
+                node_id,
+                from_user,
+                display_name,
+                content,
+                parent,
+                references,
+            } => {
+                println!(
+                    "Received chat from {} ({}): {}",
+                    display_name,
+                    from_user,
+                    &content[..content.len().min(50)]
+                );
 
                 // Convert global reference IDs to local IDs first
-                let local_refs: Vec<usize> = references.iter()
+                let local_refs: Vec<usize> = references
+                    .iter()
                     .filter_map(|g| network_state.global_to_local.get(g).copied())
                     .collect();
 
@@ -6027,11 +5836,16 @@ fn process_network_messages(
                     .and_then(|g| network_state.global_to_local.get(&g).copied())
                     .or_else(|| {
                         // Fallback to ai_response_target, but only if it's not a reference
-                        chat.tree.ai_response_target.filter(|&target| !local_refs.contains(&target))
+                        chat.tree
+                            .ai_response_target
+                            .filter(|&target| !local_refs.contains(&target))
                     })
                     .or(chat.tree.root);
 
-                println!("  -> Adding under local parent: {:?}, refs: {:?}", local_parent, local_refs);
+                println!(
+                    "  -> Adding under local parent: {:?}, refs: {:?}",
+                    local_parent, local_refs
+                );
 
                 // Determine author
                 let author = if from_user.starts_with("ai_") {
@@ -6044,18 +5858,31 @@ fn process_network_messages(
                 };
 
                 // Create message
-                let msg = ChatMessage { author, body: content };
+                let msg = ChatMessage {
+                    author,
+                    body: content,
+                };
 
                 // Add to tree with references
-                let local_id = chat.tree.add_message_with_refs(local_parent, msg, local_refs);
+                let local_id = chat
+                    .tree
+                    .add_message_with_refs(local_parent, msg, local_refs);
 
                 // Register global→local mapping
-                network_state.global_to_local.insert(node_id.clone(), local_id);
+                network_state
+                    .global_to_local
+                    .insert(node_id.clone(), local_id);
                 network_state.local_to_global.insert(local_id, node_id);
 
                 // Update global_id on the node
                 if let Some(node) = chat.tree.nodes.get_mut(&local_id) {
-                    node.global_id = Some(network_state.local_to_global.get(&local_id).unwrap().clone());
+                    node.global_id = Some(
+                        network_state
+                            .local_to_global
+                            .get(&local_id)
+                            .unwrap()
+                            .clone(),
+                    );
                 }
 
                 // Update view to show the new message
@@ -6073,20 +5900,20 @@ fn process_network_messages(
                     let mut triggers = Vec::new();
                     if let Some(node) = chat.tree.nodes.get(&local_id) {
                         let msg_author = node.message.author.clone();
-                        if let Some(branch_id) = node.branch {
-                            if let Some(branch) = chat.tree.get_branch(branch_id) {
-                                for participant_id in &branch.participants {
-                                    if let Some(participant) = chat.tree.get_participant(participant_id) {
-                                        if let ParticipantKind::AI { model, auto_respond: true, .. } = &participant.kind {
-                                            // Don't auto-respond to own message (for remote AI messages)
-                                            if msg_author != Author::Ai(model.clone()) {
-                                                triggers.push((
-                                                    local_id,
-                                                    model.clone(),
-                                                    branch_id,
-                                                ));
-                                            }
-                                        }
+                        if let Some(branch_id) = node.branch
+                            && let Some(branch) = chat.tree.get_branch(branch_id)
+                        {
+                            for participant_id in &branch.participants {
+                                if let Some(participant) = chat.tree.get_participant(participant_id)
+                                    && let ParticipantKind::AI {
+                                        model,
+                                        auto_respond: true,
+                                        ..
+                                    } = &participant.kind
+                                {
+                                    // Don't auto-respond to own message (for remote AI messages)
+                                    if msg_author != Author::Ai(model.clone()) {
+                                        triggers.push((local_id, model.clone(), branch_id));
                                     }
                                 }
                             }
@@ -6129,31 +5956,37 @@ fn apply_ai_replies(
                     }
                     // Follow behavior if watching this branch
                     if let Some(stream) = channel.active_streams.get(&target_ai_node) {
-                        follow_if_watching_branch(&mut chat.tree, stream.origin_node, target_ai_node);
+                        follow_if_watching_branch(
+                            &mut chat.tree,
+                            stream.origin_node,
+                            target_ai_node,
+                        );
                     }
                 }
             }
 
             Author::System if message.body == "END_OF_STREAM" => {
                 // Extract and save artifacts from the completed AI response
-                if let Some(conversation_id) = &chat.tree.conversation_id {
-                    if let Some(node) = chat.tree.nodes.get(&target_ai_node) {
-                        let saved_files = extract_and_save_artifacts(
-                            &node.message.body,
-                            &config.conversations_folder,
-                            conversation_id,
-                        );
-                        // Update the node with artifact filenames
-                        if !saved_files.is_empty() {
-                            if let Some(node) = chat.tree.nodes.get_mut(&target_ai_node) {
-                                node.artifacts = saved_files;
-                            }
-                        }
+                if let Some(conversation_id) = &chat.tree.conversation_id
+                    && let Some(node) = chat.tree.nodes.get(&target_ai_node)
+                {
+                    let saved_files = extract_and_save_artifacts(
+                        &node.message.body,
+                        &config.conversations_folder,
+                        conversation_id,
+                    );
+                    // Update the node with artifact filenames
+                    if !saved_files.is_empty()
+                        && let Some(node) = chat.tree.nodes.get_mut(&target_ai_node)
+                    {
+                        node.artifacts = saved_files;
                     }
                 }
 
                 // Get origin_node before removing the stream
-                let origin_node = channel.active_streams.get(&target_ai_node)
+                let origin_node = channel
+                    .active_streams
+                    .get(&target_ai_node)
                     .map(|s| s.origin_node);
 
                 // Remove this stream from active streams
@@ -6170,7 +6003,9 @@ fn apply_ai_replies(
                     }
 
                     // Clean up first_responder_claimed when no more streams reference this parent
-                    let parent_still_has_streams = channel.active_streams.values()
+                    let parent_still_has_streams = channel
+                        .active_streams
+                        .values()
                         .any(|s| s.origin_node == parent_id);
                     if !parent_still_has_streams {
                         channel.first_responder_claimed.remove(&parent_id);
@@ -6180,17 +6015,21 @@ fn apply_ai_replies(
                 // Broadcast completed AI response to network
                 if let Some(ref net_channel) = network_channel {
                     // Extract all needed values first to avoid borrow issues
-                    let broadcast_info: Option<(Option<GlobalNodeId>, String, String, Option<usize>)> =
-                        chat.tree.nodes.get(&target_ai_node).map(|node| {
-                            let existing_global_id = node.global_id.clone();
-                            let from_user = match &node.message.author {
-                                Author::Ai(m) => format!("ai_{}", m),
-                                _ => "ai_unknown".to_string(),
-                            };
-                            let content = node.message.body.clone();
-                            let parent = node.parent;
-                            (existing_global_id, from_user, content, parent)
-                        });
+                    let broadcast_info: Option<(
+                        Option<GlobalNodeId>,
+                        String,
+                        String,
+                        Option<usize>,
+                    )> = chat.tree.nodes.get(&target_ai_node).map(|node| {
+                        let existing_global_id = node.global_id.clone();
+                        let from_user = match &node.message.author {
+                            Author::Ai(m) => format!("ai_{}", m),
+                            _ => "ai_unknown".to_string(),
+                        };
+                        let content = node.message.body.clone();
+                        let parent = node.parent;
+                        (existing_global_id, from_user, content, parent)
+                    });
 
                     if let Some((existing_global_id, from_user, content, parent)) = broadcast_info {
                         // Get or create global ID
@@ -6199,8 +6038,12 @@ fn apply_ai_replies(
                         } else {
                             let gid = GlobalNodeId::new(&from_user);
                             // Store mapping
-                            network_state.global_to_local.insert(gid.clone(), target_ai_node);
-                            network_state.local_to_global.insert(target_ai_node, gid.clone());
+                            network_state
+                                .global_to_local
+                                .insert(gid.clone(), target_ai_node);
+                            network_state
+                                .local_to_global
+                                .insert(target_ai_node, gid.clone());
                             // Update node
                             if let Some(node) = chat.tree.nodes.get_mut(&target_ai_node) {
                                 node.global_id = Some(gid.clone());
@@ -6209,7 +6052,8 @@ fn apply_ai_replies(
                         };
 
                         // Get parent's global ID
-                        let parent_global = parent.and_then(|p| network_state.local_to_global.get(&p).cloned());
+                        let parent_global =
+                            parent.and_then(|p| network_state.local_to_global.get(&p).cloned());
 
                         // Send the completed response (display_name is local user who triggered this AI)
                         let _ = net_channel.outgoing_tx.send(NetworkMessage::Chat {
@@ -6230,20 +6074,20 @@ fn apply_ai_replies(
                         let completed_author = node.message.author.clone();
 
                         // Get all auto-respond AIs in this branch (excluding the one that just finished)
-                        if let Some(branch_id) = node.branch {
-                            if let Some(branch) = chat.tree.get_branch(branch_id) {
-                                for participant_id in &branch.participants {
-                                    if let Some(participant) = chat.tree.get_participant(participant_id) {
-                                        if let ParticipantKind::AI { model, auto_respond: true, .. } = &participant.kind {
-                                            // Don't auto-respond to own message
-                                            if completed_author != Author::Ai(model.clone()) {
-                                                triggers.push((
-                                                    target_ai_node,
-                                                    model.clone(),
-                                                    branch_id,
-                                                ));
-                                            }
-                                        }
+                        if let Some(branch_id) = node.branch
+                            && let Some(branch) = chat.tree.get_branch(branch_id)
+                        {
+                            for participant_id in &branch.participants {
+                                if let Some(participant) = chat.tree.get_participant(participant_id)
+                                    && let ParticipantKind::AI {
+                                        model,
+                                        auto_respond: true,
+                                        ..
+                                    } = &participant.kind
+                                {
+                                    // Don't auto-respond to own message
+                                    if completed_author != Author::Ai(model.clone()) {
+                                        triggers.push((target_ai_node, model.clone(), branch_id));
                                     }
                                 }
                             }
@@ -6308,25 +6152,28 @@ fn save_conversation_on_exit(
     }
 
     // Send Leaving message if connected
-    if network_state.connected_to.is_some() {
-        if let Some(ref channel) = network_channel {
-            let ai_models: Vec<String> = chat.tree.participants.values()
-                .filter_map(|p| {
-                    if let ParticipantKind::AI { model, .. } = &p.kind {
-                        Some(model.clone())
-                    } else {
-                        None
-                    }
-                })
-                .collect();
+    if network_state.connected_to.is_some()
+        && let Some(ref channel) = network_channel
+    {
+        let ai_models: Vec<String> = chat
+            .tree
+            .participants
+            .values()
+            .filter_map(|p| {
+                if let ParticipantKind::AI { model, .. } = &p.kind {
+                    Some(model.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
 
-            let _ = channel.outgoing_tx.send(NetworkMessage::Leaving {
-                user_id: network_state.local_user_id.clone(),
-                display_name: network_state.local_display_name.clone(),
-                ai_models,
-            });
-            println!("📤 Disconnected from server");
-        }
+        let _ = channel.outgoing_tx.send(NetworkMessage::Leaving {
+            user_id: network_state.local_user_id.clone(),
+            display_name: network_state.local_display_name.clone(),
+            ai_models,
+        });
+        println!("📤 Disconnected from server");
     }
 
     // Save conversation
@@ -6355,7 +6202,8 @@ fn main() {
     // Set up Ctrl+C handler
     ctrlc::set_handler(|| {
         CTRL_C_PRESSED.store(true, Ordering::Relaxed);
-    }).expect("Error setting Ctrl+C handler");
+    })
+    .expect("Error setting Ctrl+C handler");
 
     let args = Args::parse();
 
@@ -6386,11 +6234,23 @@ fn main() {
         )
         .add_plugins(EguiPlugin::default())
         .add_systems(Startup, startup)
-        .add_systems(Update, (check_ctrl_c, handle_network_connections, process_network_messages, apply_ai_replies, screenshot_on_key))
+        .add_systems(
+            Update,
+            (
+                check_ctrl_c,
+                handle_network_connections,
+                process_network_messages,
+                apply_ai_replies,
+                screenshot_on_key,
+            ),
+        )
         .add_systems(Last, save_conversation_on_exit)
-        .add_systems(EguiPrimaryContextPass, (
-            canvas_mindmap_ui,
-            setup_egui_style.run_if(not(resource_exists::<EguiStyleReady>))
-        ))
+        .add_systems(
+            EguiPrimaryContextPass,
+            (
+                canvas_mindmap_ui,
+                setup_egui_style.run_if(not(resource_exists::<EguiStyleReady>)),
+            ),
+        )
         .run();
 }
